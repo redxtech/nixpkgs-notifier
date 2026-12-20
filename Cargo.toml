@@ -2,7 +2,7 @@
 name = "nixpkgs-notifier"
 version = "0.1.0"
 edition = "2024"
-description = "Self-hosted Nixpkgs PR and issue milestone notifier"
+description = "self-hosted nixpkgs PR and issue milestone notifier"
 license = "MIT"
 
 [dependencies]

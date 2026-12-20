@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run a live end-to-end GitHub and Discord smoke test for nixpkgs-notifier.
+# run a live end-to-end github and discord smoke test for nixpkgs-notifier
 
 set -euo pipefail
 
@@ -32,38 +32,38 @@ JSON_TOOL=""
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/live-github-test.sh [OPTIONS]
+usage: ./scripts/live-github-test.sh [OPTIONS]
 
-Run a live end-to-end GitHub and Discord smoke test for nixpkgs-notifier.
+run a live end-to-end github and discord smoke test for nixpkgs-notifier.
 
-The script executes five steps:
-  1. Create and seed a temporary GitHub test repository.
-  2. Start a local nixpkgs-notifier daemon against that test repository.
-  3. Create two pull requests and one issue, then add them with the CLI.
-  4. Merge, promote branches, and close items to trigger Discord alerts.
-  5. Verify that all three items complete and all eight alerts deliver.
+the script executes five steps:
+  1. create and seed a temporary github test repository.
+  2. start a local nixpkgs-notifier daemon against that test repository.
+  3. create two pull requests and one issue, then add them with the CLI.
+  4. merge, promote branches, and close items to trigger discord alerts.
+  5. verify that all three items complete and all eight alerts deliver.
 
-Options:
-  --webhook-url <URL>    Use this Discord webhook URL.
-  --webhook-file <PATH>  Read the Discord webhook URL from this file.
-  --repo-name <NAME>     Set the test repository name under your GitHub user.
-                         Default: nixpkgs-notifier-test-<YYYYMMDD-HHMMSS>
-  --public               Create a public test repository.
-                         Default: create a private test repository.
-  --host <HOST>          Set the local daemon bind host or IP. Default: 127.0.0.1.
-  --port <PORT>          Set the local daemon TCP port. Default: 18787.
-  --bin <PATH>           Use this nixpkgs-notifier binary.
-                         Default: ./result/bin/nixpkgs-notifier (runs nix build
+options:
+  --webhook-url <URL>    use this discord webhook URL.
+  --webhook-file <PATH>  read the discord webhook URL from this file.
+  --repo-name <NAME>     set the test repository name under your github user.
+                         default: nixpkgs-notifier-test-<YYYYMMDD-HHMMSS>
+  --public               create a public test repository.
+                         default: create a private test repository.
+  --host <HOST>          set the local daemon bind host or IP. default: 127.0.0.1.
+  --port <PORT>          set the local daemon TCP port. default: 18787.
+  --bin <PATH>           use this nixpkgs-notifier binary.
+                         default: ./result/bin/nixpkgs-notifier (runs nix build
                          automatically when missing).
-  --keep-repo            Keep the GitHub test repository when the test ends.
-  --delete-repo          Delete the GitHub test repository when the test ends.
-  --pause                Wait for Enter before shutdown so you can inspect the
+  --keep-repo            keep the github test repository when the test ends.
+  --delete-repo          delete the github test repository when the test ends.
+  --pause                wait for enter before shutdown so you can inspect the
                          web dashboard in a browser.
-  -h, --help             Show this help text and exit.
+  -h, --help             show this help text and exit.
 
-Environment:
-  DISCORD_WEBHOOK_URL    Discord webhook URL when --webhook-url and
-                         --webhook-file are unset. When no webhook input is
+environment:
+  DISCORD_WEBHOOK_URL    discord webhook URL when --webhook-url and
+                         --webhook-file are unset. when no webhook input is
                          set, the script prompts you interactively.
 EOF
 }
@@ -77,11 +77,11 @@ log_info() {
 }
 
 log_warn() {
-  printf 'Warning: %s\n' "$1" >&2
+  printf 'warning: %s\n' "$1" >&2
 }
 
 die() {
-  printf 'Error: %s\n' "$1" >&2
+  printf 'error: %s\n' "$1" >&2
   exit 1
 }
 
@@ -135,7 +135,7 @@ cleanup() {
   stop_daemon
 
   if [[ "${exit_code}" -ne 0 && -n "${DAEMON_LOG}" && -s "${DAEMON_LOG}" ]]; then
-    printf '\nLast 40 lines from daemon log (%s):\n' "${DAEMON_LOG}" >&2
+    printf '\nlast 40 lines from daemon log (%s):\n' "${DAEMON_LOG}" >&2
     tail -n 40 "${DAEMON_LOG}" >&2 || true
   fi
 
@@ -144,8 +144,8 @@ cleanup() {
   fi
 
   if [[ "${REPO_CREATED}" -eq 1 && "${REPO_DELETED}" -eq 0 && "${TEST_COMPLETED}" -eq 0 ]]; then
-    printf '\nNote: Temporary GitHub test repository %s still exists.\n' "${FULL_REPO}" >&2
-    printf 'To delete it manually, run:\n  gh repo delete "%s" --yes\n' "${FULL_REPO}" >&2
+    printf '\nnote: temporary github test repository %s still exists.\n' "${FULL_REPO}" >&2
+    printf 'to delete it manually, run:\n  gh repo delete "%s" --yes\n' "${FULL_REPO}" >&2
   fi
 }
 
@@ -161,7 +161,7 @@ parse_args() {
         exit 0
         ;;
       --webhook-url)
-        [[ $# -ge 2 ]] || die "Option --webhook-url requires a URL argument."
+        [[ $# -ge 2 ]] || die "option --webhook-url requires a URL argument."
         WEBHOOK_URL_ARG="$2"
         shift 2
         ;;
@@ -170,7 +170,7 @@ parse_args() {
         shift
         ;;
       --webhook-file)
-        [[ $# -ge 2 ]] || die "Option --webhook-file requires a file path."
+        [[ $# -ge 2 ]] || die "option --webhook-file requires a file path."
         WEBHOOK_FILE_ARG="$2"
         shift 2
         ;;
@@ -179,7 +179,7 @@ parse_args() {
         shift
         ;;
       --repo-name)
-        [[ $# -ge 2 ]] || die "Option --repo-name requires a repository name."
+        [[ $# -ge 2 ]] || die "option --repo-name requires a repository name."
         REPO_NAME="$2"
         shift 2
         ;;
@@ -192,7 +192,7 @@ parse_args() {
         shift
         ;;
       --host)
-        [[ $# -ge 2 ]] || die "Option --host requires a host or IP address."
+        [[ $# -ge 2 ]] || die "option --host requires a host or IP address."
         HOST="$2"
         shift 2
         ;;
@@ -201,7 +201,7 @@ parse_args() {
         shift
         ;;
       --port)
-        [[ $# -ge 2 ]] || die "Option --port requires a TCP port number."
+        [[ $# -ge 2 ]] || die "option --port requires a TCP port number."
         PORT="$2"
         shift 2
         ;;
@@ -210,7 +210,7 @@ parse_args() {
         shift
         ;;
       --bin)
-        [[ $# -ge 2 ]] || die "Option --bin requires an executable path."
+        [[ $# -ge 2 ]] || die "option --bin requires an executable path."
         BIN_OVERRIDE="$2"
         shift 2
         ;;
@@ -220,14 +220,14 @@ parse_args() {
         ;;
       --keep-repo)
         if [[ "${REPO_CLEANUP_MODE}" == "delete" ]]; then
-          die "Do not pass both --keep-repo and --delete-repo."
+          die "do not pass both --keep-repo and --delete-repo."
         fi
         REPO_CLEANUP_MODE="keep"
         shift
         ;;
       --delete-repo)
         if [[ "${REPO_CLEANUP_MODE}" == "keep" ]]; then
-          die "Do not pass both --keep-repo and --delete-repo."
+          die "do not pass both --keep-repo and --delete-repo."
         fi
         REPO_CLEANUP_MODE="delete"
         shift
@@ -237,23 +237,23 @@ parse_args() {
         shift
         ;;
       *)
-        die "Unknown option '$1'. Run '$0 --help' for usage."
+        die "unknown option '$1'. run '$0 --help' for usage."
         ;;
     esac
   done
 
   if [[ -n "${WEBHOOK_URL_ARG}" && -n "${WEBHOOK_FILE_ARG}" ]]; then
-    die "Pass either --webhook-url or --webhook-file, not both."
+    die "pass either --webhook-url or --webhook-file, not both."
   fi
 
   if [[ ! "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
-    die "Port '${PORT}' is invalid. Specify an integer from 1 to 65535."
+    die "port '${PORT}' is invalid. specify an integer from 1 to 65535."
   fi
 
   HOST="$(trim_whitespace "${HOST}")"
-  [[ -n "${HOST}" ]] || die "Host must not be empty."
+  [[ -n "${HOST}" ]] || die "host must not be empty."
   if [[ "${HOST}" =~ [[:space:]/] ]]; then
-    die "Host '${HOST}' contains unsupported characters. Pass a hostname or IP without a scheme or path."
+    die "host '${HOST}' contains unsupported characters. pass a hostname or IP without a scheme or path."
   fi
 
   local bind_host="${HOST}"
@@ -262,7 +262,7 @@ parse_args() {
   elif [[ "${bind_host}" == *:*:* ]]; then
     bind_host="[${bind_host}]"
   elif [[ "${bind_host}" == *:* ]]; then
-    die "Pass only the host or IP to --host, and set the port with --port."
+    die "pass only the host or IP to --host, and set the port with --port."
   fi
 
   local client_host="${bind_host}"
@@ -282,19 +282,19 @@ parse_args() {
     REPO_NAME="nixpkgs-notifier-test-$(date +%Y%m%d-%H%M%S)"
   fi
   if [[ "${REPO_NAME}" == */* ]]; then
-    die "Pass only the repository name to --repo-name without an owner prefix."
+    die "pass only the repository name to --repo-name without an owner prefix."
   fi
   if [[ ! "${REPO_NAME}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-    die "Repository name '${REPO_NAME}' contains unsupported characters."
+    die "repository name '${REPO_NAME}' contains unsupported characters."
   fi
 }
 
 check_prerequisites() {
-  log_step "Checking prerequisites"
+  log_step "checking prerequisites"
 
   local cmd
   for cmd in gh git curl; do
-    command -v "${cmd}" >/dev/null 2>&1 || die "Required command '${cmd}' is not in PATH."
+    command -v "${cmd}" >/dev/null 2>&1 || die "required command '${cmd}' is not in PATH."
   done
 
   if command -v jq >/dev/null 2>&1; then
@@ -302,48 +302,48 @@ check_prerequisites() {
   elif command -v python3 >/dev/null 2>&1; then
     JSON_TOOL="python3"
   else
-    die "Install 'jq' (or 'python3' as fallback) to parse daemon JSON responses."
+    die "install 'jq' (or 'python3' as fallback) to parse daemon JSON responses."
   fi
   log_info "JSON parser: ${JSON_TOOL}"
 
   if ! gh auth status >/dev/null 2>&1; then
-    die "GitHub CLI is not authenticated. Run 'gh auth login' first."
+    die "github CLI is not authenticated. run 'gh auth login' first."
   fi
 
   GH_USER="$(gh api user --jq .login)"
   GH_USER="$(trim_whitespace "${GH_USER}")"
-  [[ -n "${GH_USER}" ]] || die "Failed to read GitHub username from 'gh api user'."
+  [[ -n "${GH_USER}" ]] || die "failed to read github username from 'gh api user'."
   FULL_REPO="${GH_USER}/${REPO_NAME}"
-  log_info "Authenticated GitHub user: ${GH_USER}"
-  log_info "Target test repository: ${FULL_REPO} (${VISIBILITY_FLAG#--})"
+  log_info "authenticated github user: ${GH_USER}"
+  log_info "target test repository: ${FULL_REPO} (${VISIBILITY_FLAG#--})"
 
   if curl -sf --max-time 1 "${API_URL}/api/v1/health" >/dev/null 2>&1; then
-    die "A service already responds at ${API_URL}. Choose another address with --host or --port."
+    die "a service already responds at ${API_URL}. choose another address with --host or --port."
   fi
 }
 
 resolve_binary() {
   if [[ -n "${BIN_OVERRIDE}" ]]; then
-    [[ -f "${BIN_OVERRIDE}" ]] || die "Binary '${BIN_OVERRIDE}' does not exist."
-    [[ -x "${BIN_OVERRIDE}" ]] || die "Binary '${BIN_OVERRIDE}' is not executable."
+    [[ -f "${BIN_OVERRIDE}" ]] || die "binary '${BIN_OVERRIDE}' does not exist."
+    [[ -x "${BIN_OVERRIDE}" ]] || die "binary '${BIN_OVERRIDE}' is not executable."
     BIN="$(resolve_existing_path "${BIN_OVERRIDE}")"
-    log_info "Using provided binary: ${BIN}"
+    log_info "using provided binary: ${BIN}"
     return
   fi
 
   local default_bin="${PROJECT_ROOT}/result/bin/nixpkgs-notifier"
   if [[ -x "${default_bin}" ]]; then
     BIN="${default_bin}"
-    log_info "Using existing build: ${BIN}"
+    log_info "using existing build: ${BIN}"
     return
   fi
 
-  command -v nix >/dev/null 2>&1 || die "Binary '${default_bin}' is missing and 'nix' is not in PATH."
-  log_info "Building nixpkgs-notifier with 'nix build'..."
+  command -v nix >/dev/null 2>&1 || die "binary '${default_bin}' is missing and 'nix' is not in PATH."
+  log_info "building nixpkgs-notifier with 'nix build'..."
   (cd "${PROJECT_ROOT}" && nix build)
-  [[ -x "${default_bin}" ]] || die "Build finished, but '${default_bin}' is missing or not executable."
+  [[ -x "${default_bin}" ]] || die "build finished, but '${default_bin}' is missing or not executable."
   BIN="${default_bin}"
-  log_info "Built binary: ${BIN}"
+  log_info "built binary: ${BIN}"
 }
 
 resolve_webhook_url() {
@@ -352,8 +352,8 @@ resolve_webhook_url() {
   if [[ -n "${WEBHOOK_URL_ARG}" ]]; then
     raw_webhook="${WEBHOOK_URL_ARG}"
   elif [[ -n "${WEBHOOK_FILE_ARG}" ]]; then
-    [[ -f "${WEBHOOK_FILE_ARG}" ]] || die "Webhook file '${WEBHOOK_FILE_ARG}' does not exist."
-    [[ -r "${WEBHOOK_FILE_ARG}" ]] || die "Webhook file '${WEBHOOK_FILE_ARG}' is not readable."
+    [[ -f "${WEBHOOK_FILE_ARG}" ]] || die "webhook file '${WEBHOOK_FILE_ARG}' does not exist."
+    [[ -r "${WEBHOOK_FILE_ARG}" ]] || die "webhook file '${WEBHOOK_FILE_ARG}' is not readable."
     raw_webhook="$(<"${WEBHOOK_FILE_ARG}")"
   elif [[ -n "${DISCORD_WEBHOOK_URL:-}" ]]; then
     raw_webhook="${DISCORD_WEBHOOK_URL}"
@@ -361,16 +361,16 @@ resolve_webhook_url() {
     raw_webhook="${NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL}"
   else
     if [[ ! -t 0 ]]; then
-      die "No Discord webhook URL provided. Set --webhook-url, --webhook-file, or DISCORD_WEBHOOK_URL."
+      die "no discord webhook URL provided. set --webhook-url, --webhook-file, or DISCORD_WEBHOOK_URL."
     fi
-    read -r -s -p "Enter Discord webhook URL: " raw_webhook
+    read -r -s -p "enter discord webhook URL: " raw_webhook
     printf '\n' >&2
   fi
 
   WEBHOOK_URL="$(trim_whitespace "${raw_webhook}")"
-  [[ -n "${WEBHOOK_URL}" ]] || die "Discord webhook URL must not be empty."
+  [[ -n "${WEBHOOK_URL}" ]] || die "discord webhook URL must not be empty."
   if [[ "${WEBHOOK_URL}" != https://* && "${WEBHOOK_URL}" != http://* ]]; then
-    die "Discord webhook URL must start with https:// or http://."
+    die "discord webhook URL must start with https:// or http://."
   fi
 }
 
@@ -414,7 +414,7 @@ json_verify_final_state() {
       and ([.[] | select(.number == $pr_a and .tracking_status == "completed")] | length == 1)
       and ([.[] | select(.number == $pr_b and .tracking_status == "completed")] | length == 1)
       and ([.[] | select(.number == $issue_c and .tracking_status == "completed")] | length == 1)
-      ' <<<"${items_json}" >/dev/null || die "Final item check failed: not all 3 watched items are marked completed."
+      ' <<<"${items_json}" >/dev/null || die "final item check failed: not all 3 watched items are marked completed."
 
     jq -e \
       --argjson pr_a "${pr_a}" \
@@ -430,7 +430,7 @@ json_verify_final_state() {
       and ([.[] | select(.item_number == $pr_a and .milestone == "branch:nixos-unstable" and .delivery_status == "delivered")] | length == 1)
       and ([.[] | select(.item_number == $pr_b and .milestone == "pr_closed" and .delivery_status == "delivered")] | length == 1)
       and ([.[] | select(.item_number == $issue_c and .milestone == "issue_closed" and .delivery_status == "delivered")] | length == 1)
-      ' <<<"${events_json}" >/dev/null || die "Final event check failed: expected 8 delivered Discord notifications."
+      ' <<<"${events_json}" >/dev/null || die "final event check failed: expected 8 delivered discord notifications."
   else
     python3 -c '
 import json, sys
@@ -460,7 +460,7 @@ expected = {
 if len(delivered) != 8 or set(delivered) != expected:
     sys.exit(2)
 ' "${items_json}" "${events_json}" "${pr_a}" "${pr_b}" "${issue_c}" \
-      || die "Final state verification failed: expected 3 completed items and 8 delivered notifications."
+      || die "final state verification failed: expected 3 completed items and 8 delivered notifications."
   fi
 }
 
@@ -476,13 +476,13 @@ poll_until_delivered() {
     events_json="$(curl -sf "${API_URL}/api/v1/events?limit=20")"
     status="$(json_event_delivery_status "${events_json}" "${item_num}" "${milestone}")"
     if [[ "${status}" == "delivered" ]]; then
-      log_info "Verified ${label}: milestone '${milestone}' for #${item_num} is delivered."
+      log_info "verified ${label}: milestone '${milestone}' for #${item_num} is delivered."
       return 0
     fi
-    log_info "Waiting for GitHub state or webhook delivery (${attempt}/6, current status: ${status:-unrecorded})..."
+    log_info "waiting for github state or webhook delivery (${attempt}/6, current status: ${status:-unrecorded})..."
   done
 
-  die "Timed out waiting for milestone '${milestone}' on #${item_num} to reach 'delivered'."
+  die "timed out waiting for milestone '${milestone}' on #${item_num} to reach 'delivered'."
 }
 
 delete_remote_repo() {
@@ -495,13 +495,13 @@ delete_remote_repo() {
   local delete_output=""
   if delete_output="$(gh repo delete "${delete_args[@]}" 2>&1)"; then
     REPO_DELETED=1
-    log_info "Deleted GitHub test repository ${FULL_REPO}."
+    log_info "deleted github test repository ${FULL_REPO}."
   else
-    log_warn "Could not delete ${FULL_REPO} automatically."
+    log_warn "could not delete ${FULL_REPO} automatically."
     if [[ -n "${delete_output}" ]]; then
       printf '  gh output: %s\n' "${delete_output}" >&2
     fi
-    printf 'To grant delete_repo scope and remove the test repository, run:\n' >&2
+    printf 'to grant delete_repo scope and remove the test repository, run:\n' >&2
     printf '  gh auth refresh -h github.com -s delete_repo && gh repo delete "%s" --yes\n' "${FULL_REPO}" >&2
   fi
 }
@@ -509,28 +509,28 @@ delete_remote_repo() {
 handle_repo_retention() {
   case "${REPO_CLEANUP_MODE}" in
     delete)
-      log_step "Deleting temporary GitHub test repository"
+      log_step "deleting temporary github test repository"
       delete_remote_repo
       ;;
     keep)
-      log_step "Keeping temporary GitHub test repository"
-      log_info "Repository URL: https://github.com/${FULL_REPO}"
-      log_info "Delete later with: gh repo delete \"${FULL_REPO}\" --yes"
+      log_step "keeping temporary github test repository"
+      log_info "repository URL: https://github.com/${FULL_REPO}"
+      log_info "delete later with: gh repo delete \"${FULL_REPO}\" --yes"
       ;;
     prompt)
-      log_step "Repository cleanup"
+      log_step "repository cleanup"
       if [[ -t 0 ]]; then
         local answer=""
-        read -r -p "Delete temporary GitHub test repository ${FULL_REPO}? [y/N]: " answer
+        read -r -p "delete temporary github test repository ${FULL_REPO}? [y/N]: " answer
         if [[ "${answer}" =~ ^[Yy]([Ee][Ss])?$ ]]; then
           delete_remote_repo
         else
-          log_info "Kept repository: https://github.com/${FULL_REPO}"
-          log_info "Delete later with: gh repo delete \"${FULL_REPO}\" --yes"
+          log_info "kept repository: https://github.com/${FULL_REPO}"
+          log_info "delete later with: gh repo delete \"${FULL_REPO}\" --yes"
         fi
       else
-        log_info "Standard input is not a terminal. Kept https://github.com/${FULL_REPO}."
-        log_info "Delete later with: gh repo delete \"${FULL_REPO}\" --yes"
+        log_info "standard input is not a terminal. kept https://github.com/${FULL_REPO}."
+        log_info "delete later with: gh repo delete \"${FULL_REPO}\" --yes"
       fi
       ;;
   esac
@@ -542,7 +542,7 @@ main() {
   resolve_binary
   resolve_webhook_url
 
-  # Clear ambient service environment variables so the test config.toml stays authoritative.
+  # clear ambient service environment variables so the test config.toml stays authoritative
   unset \
     NIXPKGS_NOTIFIER_CONFIG \
     NIXPKGS_NOTIFIER_API_URL \
@@ -570,9 +570,9 @@ main() {
   DAEMON_LOG="${WORK_DIR}/daemon.log"
 
   # ---------------------------------------------------------------------------
-  # Step 1: Create and seed the temporary GitHub test repository
+  # step 1: create and seed the temporary github test repository
   # ---------------------------------------------------------------------------
-  log_step "Step 1/5: Creating and seeding GitHub test repository ${FULL_REPO}"
+  log_step "step 1/5: creating and seeding github test repository ${FULL_REPO}"
   mkdir -p "${REPO_DIR}/pkgs"
   git -C "${REPO_DIR}" init -q
   git -C "${REPO_DIR}" symbolic-ref HEAD refs/heads/master
@@ -594,33 +594,33 @@ main() {
   cat >"${REPO_DIR}/README.md" <<EOF
 # ${REPO_NAME}
 
-Temporary live smoke-test repository for \`nixpkgs-notifier\`.
+temporary live smoke-test repository for \`nixpkgs-notifier\`.
 EOF
   printf 'seed = true\n' >"${REPO_DIR}/pkgs/seed.toml"
 
   git -C "${REPO_DIR}" add README.md pkgs/seed.toml
-  git -C "${REPO_DIR}" commit -q -m "Initial seed commit on master"
+  git -C "${REPO_DIR}" commit -q -m "initial seed commit on master"
   git -C "${REPO_DIR}" branch nixpkgs-unstable master
   git -C "${REPO_DIR}" branch nixos-unstable master
 
   gh repo create "${FULL_REPO}" "${VISIBILITY_FLAG}" \
-    --description "Temporary live smoke-test repository for nixpkgs-notifier"
+    --description "temporary live smoke-test repository for nixpkgs-notifier"
   REPO_CREATED=1
 
   git -C "${REPO_DIR}" remote add origin "https://github.com/${FULL_REPO}.git"
-  log_info "Pushing master, nixpkgs-unstable, and nixos-unstable branches..."
+  log_info "pushing master, nixpkgs-unstable, and nixos-unstable branches..."
   GIT_TERMINAL_PROMPT=0 git -C "${REPO_DIR}" push -q -u origin master
   GIT_TERMINAL_PROMPT=0 git -C "${REPO_DIR}" push -q -u origin nixpkgs-unstable nixos-unstable
-  log_info "Repository ready: https://github.com/${FULL_REPO}"
+  log_info "repository ready: https://github.com/${FULL_REPO}"
 
   # ---------------------------------------------------------------------------
-  # Step 2: Start the local nixpkgs-notifier daemon
+  # step 2: start the local nixpkgs-notifier daemon
   # ---------------------------------------------------------------------------
-  log_step "Step 2/5: Starting nixpkgs-notifier daemon on ${LISTEN_ADDR}"
+  log_step "step 2/5: starting nixpkgs-notifier daemon on ${LISTEN_ADDR}"
   local gh_token
   gh_token="$(gh auth token)"
   gh_token="$(trim_whitespace "${gh_token}")"
-  [[ -n "${gh_token}" ]] || die "Failed to obtain a GitHub token from 'gh auth token'."
+  [[ -n "${gh_token}" ]] || die "failed to obtain a github token from 'gh auth token'."
 
   install -m 0600 /dev/null "${CONFIG_FILE}"
   cat >"${CONFIG_FILE}" <<EOF
@@ -643,7 +643,7 @@ EOF
   local check_idx
   for ((check_idx = 0; check_idx < 50; check_idx++)); do
     if ! kill -0 "${DAEMON_PID}" 2>/dev/null; then
-      die "Daemon exited early during startup. Check the log output below."
+      die "daemon exited early during startup. check the log output below."
     fi
     if curl -sf "${API_URL}/api/v1/health" >/dev/null 2>&1; then
       ready=1
@@ -651,17 +651,17 @@ EOF
     fi
     sleep 0.2
   done
-  [[ "${ready}" -eq 1 ]] || die "Daemon did not respond at ${API_URL}/api/v1/health within 10 seconds."
+  [[ "${ready}" -eq 1 ]] || die "daemon did not respond at ${API_URL}/api/v1/health within 10 seconds."
 
-  log_info "Daemon PID ${DAEMON_PID} is healthy (listening on ${LISTEN_ADDR})."
-  log_info "Web dashboard URL: ${API_URL}/"
+  log_info "daemon PID ${DAEMON_PID} is healthy (listening on ${LISTEN_ADDR})."
+  log_info "web dashboard URL: ${API_URL}/"
 
   # ---------------------------------------------------------------------------
-  # Step 3: Create two pull requests and one issue, then register via CLI
+  # step 3: create two pull requests and one issue, then register via CLI
   # ---------------------------------------------------------------------------
-  log_step "Step 3/5: Creating GitHub items and registering them via CLI"
+  log_step "step 3/5: creating github items and registering them via CLI"
 
-  # PR A: full merge and branch promotion pipeline (registered by bare number).
+  # PR a: full merge and branch promotion pipeline (registered by bare number)
   git -C "${REPO_DIR}" checkout -q -b feat/pkg-alpha master
   printf 'pname = "pkg-alpha"\nversion = "1.0.0"\n' >"${REPO_DIR}/pkgs/pkg-alpha.toml"
   git -C "${REPO_DIR}" add pkgs/pkg-alpha.toml
@@ -673,15 +673,15 @@ EOF
     --base master \
     --head feat/pkg-alpha \
     --title "pkg-alpha: init at 1.0.0" \
-    --body "Live smoke test PR A: tracks merge into master and promotion to nixpkgs-unstable and nixos-unstable.")"
+    --body "live smoke test PR a: tracks merge into master and promotion to nixpkgs-unstable and nixos-unstable.")"
   pr_a_url="$(printf '%s\n' "${pr_a_url}" | tail -n 1 | tr -d '\r')"
   pr_a_num="${pr_a_url##*/}"
-  [[ "${pr_a_num}" =~ ^[0-9]+$ ]] || die "Could not parse PR A number from '${pr_a_url}'."
-  log_info "Created PR A (#${pr_a_num}): ${pr_a_url}"
-  log_info "Registering PR A by bare number (${pr_a_num})..."
+  [[ "${pr_a_num}" =~ ^[0-9]+$ ]] || die "could not parse PR a number from '${pr_a_url}'."
+  log_info "created PR a (#${pr_a_num}): ${pr_a_url}"
+  log_info "registering PR a by bare number (${pr_a_num})..."
   "${BIN}" --api-url "${API_URL}" add "${pr_a_num}"
 
-  # PR B: closed without merge (registered by owner/repo#number shorthand).
+  # PR b: closed without merge (registered by owner/repo#number shorthand)
   git -C "${REPO_DIR}" checkout -q -b feat/pkg-beta master
   printf 'pname = "pkg-beta"\nversion = "0.1.0-draft"\n' >"${REPO_DIR}/pkgs/pkg-beta.toml"
   git -C "${REPO_DIR}" add pkgs/pkg-beta.toml
@@ -694,36 +694,36 @@ EOF
     --base master \
     --head feat/pkg-beta \
     --title "pkg-beta: experimental draft" \
-    --body "Live smoke test PR B: closes without merge to test pr_closed alerts.")"
+    --body "live smoke test PR b: closes without merge to test pr_closed alerts.")"
   pr_b_url="$(printf '%s\n' "${pr_b_url}" | tail -n 1 | tr -d '\r')"
   pr_b_num="${pr_b_url##*/}"
-  [[ "${pr_b_num}" =~ ^[0-9]+$ ]] || die "Could not parse PR B number from '${pr_b_url}'."
-  log_info "Created PR B (#${pr_b_num}): ${pr_b_url}"
-  log_info "Registering PR B by repo shorthand (${FULL_REPO}#${pr_b_num})..."
+  [[ "${pr_b_num}" =~ ^[0-9]+$ ]] || die "could not parse PR b number from '${pr_b_url}'."
+  log_info "created PR b (#${pr_b_num}): ${pr_b_url}"
+  log_info "registering PR b by repo shorthand (${FULL_REPO}#${pr_b_num})..."
   "${BIN}" --api-url "${API_URL}" add "${FULL_REPO}#${pr_b_num}"
 
-  # Issue C: issue close lifecycle (registered by full GitHub URL).
+  # issue c: issue close lifecycle (registered by full github URL)
   local issue_c_url issue_c_num
   issue_c_url="$(gh issue create -R "${FULL_REPO}" \
     --title "pkg-alpha: build failure on aarch64-linux" \
-    --body "Live smoke test Issue C: closes to test issue_closed alerts.")"
+    --body "live smoke test issue c: closes to test issue_closed alerts.")"
   issue_c_url="$(printf '%s\n' "${issue_c_url}" | tail -n 1 | tr -d '\r')"
   issue_c_num="${issue_c_url##*/}"
-  [[ "${issue_c_num}" =~ ^[0-9]+$ ]] || die "Could not parse Issue C number from '${issue_c_url}'."
-  log_info "Created Issue C (#${issue_c_num}): ${issue_c_url}"
-  log_info "Registering Issue C by full URL (${issue_c_url})..."
+  [[ "${issue_c_num}" =~ ^[0-9]+$ ]] || die "could not parse issue c number from '${issue_c_url}'."
+  log_info "created issue c (#${issue_c_num}): ${issue_c_url}"
+  log_info "registering issue c by full URL (${issue_c_url})..."
   "${BIN}" --api-url "${API_URL}" add "${issue_c_url}"
 
-  log_info "Listing active watched items:"
+  log_info "listing active watched items:"
   "${BIN}" --api-url "${API_URL}" list --status active
 
   # ---------------------------------------------------------------------------
-  # Step 4: Trigger lifecycle and branch milestones + Discord notifications
+  # step 4: trigger lifecycle and branch milestones + discord notifications
   # ---------------------------------------------------------------------------
-  log_step "Step 4/5: Triggering milestones and live Discord notifications"
+  log_step "step 4/5: triggering milestones and live discord notifications"
 
-  # 4.1 Merge PR A into master -> pr_merged
-  log_info "1/5 Merging PR A (#${pr_a_num}) into master..."
+  # 4.1 merge PR a into master -> pr_merged
+  log_info "1/5 merging PR a (#${pr_a_num}) into master..."
   local merge_ok=0
   local merge_try
   for ((merge_try = 1; merge_try <= 5; merge_try++)); do
@@ -733,39 +733,39 @@ EOF
     fi
     sleep 2
   done
-  [[ "${merge_ok}" -eq 1 ]] || die "Failed to merge PR A (#${pr_a_num})."
-  poll_until_delivered "${pr_a_num}" "pr_merged" "Discord Notification 1/5"
+  [[ "${merge_ok}" -eq 1 ]] || die "failed to merge PR a (#${pr_a_num})."
+  poll_until_delivered "${pr_a_num}" "pr_merged" "discord notification 1/5"
 
-  # 4.2 Promote master into nixpkgs-unstable -> branch:nixpkgs-unstable
-  log_info "2/5 Promoting master into nixpkgs-unstable..."
+  # 4.2 promote master into nixpkgs-unstable -> branch:nixpkgs-unstable
+  log_info "2/5 promoting master into nixpkgs-unstable..."
   GIT_TERMINAL_PROMPT=0 git -C "${REPO_DIR}" fetch -q origin master
   GIT_TERMINAL_PROMPT=0 git -C "${REPO_DIR}" push -q origin origin/master:refs/heads/nixpkgs-unstable
-  poll_until_delivered "${pr_a_num}" "branch:nixpkgs-unstable" "Discord Notification 2/5"
+  poll_until_delivered "${pr_a_num}" "branch:nixpkgs-unstable" "discord notification 2/5"
 
-  # 4.3 Promote master into nixos-unstable -> branch:nixos-unstable (completes PR A)
-  log_info "3/5 Promoting master into nixos-unstable..."
+  # 4.3 promote master into nixos-unstable -> branch:nixos-unstable (completes PR a)
+  log_info "3/5 promoting master into nixos-unstable..."
   GIT_TERMINAL_PROMPT=0 git -C "${REPO_DIR}" push -q origin origin/master:refs/heads/nixos-unstable
-  poll_until_delivered "${pr_a_num}" "branch:nixos-unstable" "Discord Notification 3/5"
+  poll_until_delivered "${pr_a_num}" "branch:nixos-unstable" "discord notification 3/5"
 
-  # 4.4 Close PR B without merging -> pr_closed (completes PR B)
-  log_info "4/5 Closing PR B (#${pr_b_num}) without merge..."
+  # 4.4 close PR b without merging -> pr_closed (completes PR b)
+  log_info "4/5 closing PR b (#${pr_b_num}) without merge..."
   gh pr close "${pr_b_num}" -R "${FULL_REPO}"
-  poll_until_delivered "${pr_b_num}" "pr_closed" "Discord Notification 4/5"
+  poll_until_delivered "${pr_b_num}" "pr_closed" "discord notification 4/5"
 
-  # 4.5 Close Issue C -> issue_closed (completes Issue C)
-  log_info "5/5 Closing Issue C (#${issue_c_num})..."
+  # 4.5 close issue c -> issue_closed (completes issue c)
+  log_info "5/5 closing issue c (#${issue_c_num})..."
   gh issue close "${issue_c_num}" -R "${FULL_REPO}"
-  poll_until_delivered "${issue_c_num}" "issue_closed" "Discord Notification 5/5"
+  poll_until_delivered "${issue_c_num}" "issue_closed" "discord notification 5/5"
 
   # ---------------------------------------------------------------------------
-  # Step 5: Verify final CLI output and API delivery state
+  # step 5: verify final CLI output and API delivery state
   # ---------------------------------------------------------------------------
-  log_step "Step 5/5: Verifying final watched items and notification event log"
+  log_step "step 5/5: verifying final watched items and notification event log"
 
-  printf '\n--- Watched items (--status all) ---\n'
+  printf '\n--- watched items (--status all) ---\n'
   "${BIN}" --api-url "${API_URL}" list --status all
 
-  printf '\n--- Milestone events (--limit 20) ---\n'
+  printf '\n--- milestone events (--limit 20) ---\n'
   "${BIN}" --api-url "${API_URL}" events --limit 20
 
   local final_items_json final_events_json
@@ -779,15 +779,15 @@ EOF
     "${issue_c_num}"
 
   TEST_COMPLETED=1
-  printf '\nSUCCESS: All 3 items reached completed status and all 8 Discord notifications delivered.\n'
-  printf 'Check your Discord channel for the 8 embeds from %s.\n' "${FULL_REPO}"
+  printf '\nsuccess: all 3 items reached completed status and all 8 discord notifications delivered.\n'
+  printf 'check your discord channel for the 8 embeds from %s.\n' "${FULL_REPO}"
 
   if [[ "${PAUSE_BEFORE_EXIT}" -eq 1 ]]; then
-    printf '\nWeb dashboard is live at %s/ (listening on %s)\n' "${API_URL}" "${LISTEN_ADDR}"
+    printf '\nweb dashboard is live at %s/ (listening on %s)\n' "${API_URL}" "${LISTEN_ADDR}"
     if [[ -t 0 ]]; then
-      read -r -p "Press Enter to stop the daemon and continue cleanup..." _
+      read -r -p "press enter to stop the daemon and continue cleanup..." _
     else
-      log_warn "Option --pause ignored because standard input is not a terminal."
+      log_warn "option --pause ignored because standard input is not a terminal."
     fi
   fi
 

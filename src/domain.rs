@@ -12,7 +12,7 @@ pub const DEFAULT_REPO: &str = "NixOS/nixpkgs";
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum DomainError {
     #[error(
-        "invalid item input '{0}': expected a positive number, owner/repo#number, or GitHub PR/issue URL"
+        "invalid item input '{0}': expected a positive number, owner/repo#number, or github PR/issue URL"
     )]
     InvalidInput(String),
     #[error("invalid repository slug '{0}': expected 'owner/repo'")]
@@ -217,11 +217,11 @@ impl Milestone {
 
     pub fn label(&self) -> String {
         match self {
-            Self::ItemAdded => "Added to watch list".to_string(),
-            Self::IssueClosed => "Issue closed".to_string(),
-            Self::PrClosed => "Pull request closed without merge".to_string(),
-            Self::PrMerged => "Pull request merged".to_string(),
-            Self::PrBranch(branch) => format!("Landed in {branch}"),
+            Self::ItemAdded => "added to watch list".to_string(),
+            Self::IssueClosed => "issue closed".to_string(),
+            Self::PrClosed => "pull request closed without merge".to_string(),
+            Self::PrMerged => "pull request merged".to_string(),
+            Self::PrBranch(branch) => format!("landed in {branch}"),
         }
     }
 
@@ -336,8 +336,8 @@ fn parse_positive_u64(s: &str, raw: &str) -> Result<u64, DomainError> {
     Ok(number)
 }
 
-/// Parse a bare number (`351234`), `#`-prefixed number (`#351234`),
-/// `owner/repo#number` shorthand, or GitHub pull request / issue URL.
+/// parse a bare number (`351234`), `#`-prefixed number (`#351234`),
+/// `owner/repo#number` shorthand, or github pull request / issue URL
 pub fn parse_item_input_with_repo(
     raw: &str,
     default_repo: &str,
@@ -349,7 +349,7 @@ pub fn parse_item_input_with_repo(
 
     let default_repo = validate_repo_slug(default_repo)?;
 
-    // 1. Bare number or `#number`.
+    // 1. bare number or `#number`
     let number_candidate = trimmed.strip_prefix('#').unwrap_or(trimmed);
     if !number_candidate.is_empty() && number_candidate.bytes().all(|b| b.is_ascii_digit()) {
         let number = parse_positive_u64(number_candidate, raw)?;
@@ -360,7 +360,7 @@ pub fn parse_item_input_with_repo(
         });
     }
 
-    // 2. `owner/repo#number` shorthand (without scheme / github.com prefix).
+    // 2. `owner/repo#number` shorthand (without scheme / github.com prefix)
     if !trimmed.contains("://")
         && !trimmed
             .split('/')
@@ -379,7 +379,7 @@ pub fn parse_item_input_with_repo(
         });
     }
 
-    // 3. GitHub pull request or issue URL (`https://github.com/owner/repo/pull/123` or `/issues/123`).
+    // 3. github pull request or issue URL (`https://github.com/owner/repo/pull/123` or `/issues/123`)
     let without_scheme = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
@@ -553,7 +553,7 @@ pub enum ServiceError {
     InvalidInput(String),
     #[error("{0}")]
     NotFound(String),
-    #[error("GitHub upstream error: {0}")]
+    #[error("github upstream error: {0}")]
     Upstream(String),
     #[error("internal error: {0}")]
     Internal(String),
@@ -644,10 +644,10 @@ mod tests {
     fn roundtrips_dynamic_branch_milestones_and_legacy_aliases() {
         let dynamic = Milestone::branch("production");
         assert_eq!(dynamic.as_code(), "branch:production");
-        assert_eq!(dynamic.label(), "Landed in production");
+        assert_eq!(dynamic.label(), "landed in production");
         assert_eq!(Milestone::from_str("branch:production").unwrap(), dynamic);
 
-        // Legacy v0/v1 strings parse into canonical branch milestones.
+        // legacy v0/v1 strings parse into canonical branch milestones
         assert_eq!(
             Milestone::from_str("pr_nixpkgs_unstable").unwrap(),
             Milestone::branch("nixpkgs-unstable")
@@ -658,7 +658,7 @@ mod tests {
         );
 
         assert_eq!(Milestone::ItemAdded.as_code(), "item_added");
-        assert_eq!(Milestone::ItemAdded.label(), "Added to watch list");
+        assert_eq!(Milestone::ItemAdded.label(), "added to watch list");
         assert_eq!(
             Milestone::from_str("item_added").unwrap(),
             Milestone::ItemAdded

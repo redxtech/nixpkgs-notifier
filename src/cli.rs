@@ -15,22 +15,22 @@ use crate::domain::{
 #[command(
     name = "nixpkgs-notifier",
     version,
-    about = "Track GitHub pull requests and issues and send Discord webhook notifications"
+    about = "track github pull requests and issues and send discord webhook notifications"
 )]
 pub struct Cli {
-    /// Base HTTP URL of the nixpkgs-notifier daemon [env: NIXPKGS_NOTIFIER_API_URL] [default: http://127.0.0.1:8787].
+    /// base HTTP URL of the nixpkgs-notifier daemon [env: NIXPKGS_NOTIFIER_API_URL] [default: http://127.0.0.1:8787]
     #[arg(long, global = true)]
     pub api_url: Option<String>,
 
-    /// Path to a TOML configuration file [env: NIXPKGS_NOTIFIER_CONFIG] [default: $XDG_CONFIG_HOME/nixpkgs-notifier/config.toml].
+    /// path to a TOML configuration file [env: NIXPKGS_NOTIFIER_CONFIG] [default: $XDG_CONFIG_HOME/nixpkgs-notifier/config.toml]
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
-    /// Bearer API key for protected daemon endpoints [env: NIXPKGS_NOTIFIER_API_KEY].
+    /// bearer API key for protected daemon endpoints [env: NIXPKGS_NOTIFIER_API_KEY]
     #[arg(long, global = true, conflicts_with = "api_key_file")]
     pub api_key: Option<String>,
 
-    /// Path to a file containing the Bearer API key [env: NIXPKGS_NOTIFIER_API_KEY_FILE].
+    /// path to a file containing the bearer API key [env: NIXPKGS_NOTIFIER_API_KEY_FILE]
     #[arg(long, global = true)]
     pub api_key_file: Option<PathBuf>,
 
@@ -40,63 +40,63 @@ pub struct Cli {
 
 #[derive(Debug, Clone, Default, Args)]
 pub struct ServeArgs {
-    /// TCP socket address for the local HTTP server [env: NIXPKGS_NOTIFIER_LISTEN] [default: 127.0.0.1:8787].
+    /// TCP socket address for the local HTTP server [env: NIXPKGS_NOTIFIER_LISTEN] [default: 127.0.0.1:8787]
     #[arg(long)]
     pub listen: Option<String>,
 
-    /// Path to the SQLite database file [env: NIXPKGS_NOTIFIER_DB_PATH] [default: state.db].
+    /// path to the sqlite database file [env: NIXPKGS_NOTIFIER_DB_PATH] [default: state.db]
     #[arg(long)]
     pub db_path: Option<PathBuf>,
 
-    /// Poll interval in seconds for GitHub checks [env: NIXPKGS_NOTIFIER_POLL_INTERVAL_SECS] [default: 300].
+    /// poll interval in seconds for github checks [env: NIXPKGS_NOTIFIER_POLL_INTERVAL_SECS] [default: 300]
     #[arg(long)]
     pub poll_interval_secs: Option<u64>,
 
-    /// Discord webhook URL string [env: NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL].
+    /// discord webhook URL string [env: NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL]
     #[arg(long, conflicts_with = "discord_webhook_url_file")]
     pub discord_webhook_url: Option<String>,
 
-    /// Path to a file containing the Discord webhook URL [env: NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL_FILE].
+    /// path to a file containing the discord webhook URL [env: NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL_FILE]
     #[arg(long)]
     pub discord_webhook_url_file: Option<PathBuf>,
 
-    /// Optional GitHub personal access token string [env: NIXPKGS_NOTIFIER_GITHUB_TOKEN].
+    /// optional github personal access token string [env: NIXPKGS_NOTIFIER_GITHUB_TOKEN]
     #[arg(long, conflicts_with = "github_token_file")]
     pub github_token: Option<String>,
 
-    /// Optional path to a file containing a GitHub personal access token [env: NIXPKGS_NOTIFIER_GITHUB_TOKEN_FILE].
+    /// optional path to a file containing a github personal access token [env: NIXPKGS_NOTIFIER_GITHUB_TOKEN_FILE]
     #[arg(long)]
     pub github_token_file: Option<PathBuf>,
 
-    /// Default GitHub repository slug (owner/repo) for bare numbers [env: NIXPKGS_NOTIFIER_DEFAULT_REPO] [default: NixOS/nixpkgs].
+    /// default github repository slug (owner/repo) for bare numbers [env: NIXPKGS_NOTIFIER_DEFAULT_REPO] [default: NixOS/nixpkgs]
     #[arg(long)]
     pub default_repo: Option<String>,
 
-    /// Comma-separated downstream target branches for the default repository [env: NIXPKGS_NOTIFIER_BRANCHES].
+    /// comma-separated downstream target branches for the default repository [env: NIXPKGS_NOTIFIER_BRANCHES]
     #[arg(long, value_delimiter = ',')]
     pub branches: Option<Vec<String>>,
 
-    /// Disable downstream branch tracking for the default repository (`branches = []`).
+    /// disable downstream branch tracking for the default repository (`branches = []`)
     #[arg(long, conflicts_with = "branches")]
     pub no_branches: bool,
 
-    /// Comma-separated base branches eligible for downstream branch tracking [env: NIXPKGS_NOTIFIER_BASE_BRANCHES].
+    /// comma-separated base branches eligible for downstream branch tracking [env: NIXPKGS_NOTIFIER_BASE_BRANCHES]
     #[arg(long, value_delimiter = ',')]
     pub base_branches: Option<Vec<String>>,
 
-    /// Comma-separated notification event triggers (`pr_merged`, `pr_branch`, `branch:<name>`, `pr_closed`, `issue_closed`, `all`, `none`) [env: NIXPKGS_NOTIFIER_EVENTS].
+    /// comma-separated notification event triggers (`pr_merged`, `pr_branch`, `branch:<name>`, `pr_closed`, `issue_closed`, `all`, `none`) [env: NIXPKGS_NOTIFIER_EVENTS]
     #[arg(long, value_delimiter = ',')]
     pub events: Option<Vec<String>>,
 
-    /// Send a Discord webhook notification when adding a new item [env: NIXPKGS_NOTIFIER_NOTIFY_ON_ADD] [default: true].
+    /// send a discord webhook notification when adding a new item [env: NIXPKGS_NOTIFIER_NOTIFY_ON_ADD] [default: true]
     #[arg(long, conflicts_with = "no_notify_on_add")]
     pub notify_on_add: bool,
 
-    /// Disable Discord webhook notifications when adding a new item.
+    /// disable discord webhook notifications when adding a new item
     #[arg(long, conflicts_with = "notify_on_add")]
     pub no_notify_on_add: bool,
 
-    /// Seed items (number, #number, owner/repo#number, or GitHub URL) to register at startup [env: NIXPKGS_NOTIFIER_WATCH].
+    /// seed items (number, #number, owner/repo#number, or github URL) to register at startup [env: NIXPKGS_NOTIFIER_WATCH]
     #[arg(long = "watch")]
     pub watch: Vec<String>,
 }
@@ -147,35 +147,35 @@ impl ServeArgs {
 #[derive(Debug, Clone, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum Commands {
-    /// Run the polling daemon and local HTTP API server.
+    /// run the polling daemon and local HTTP API server
     Serve(ServeArgs),
-    /// Register a GitHub pull request or issue for tracking.
+    /// register a github pull request or issue for tracking
     Add {
-        /// Item number, #number, owner/repo#number, or GitHub PR/issue URL.
+        /// item number, #number, owner/repo#number, or github PR/issue URL
         input: String,
     },
-    /// List watched items filtered by tracking status and optional repository.
+    /// list watched items filtered by tracking status and optional repository
     List {
-        /// Filter items by tracking status (active, completed, or all).
+        /// filter items by tracking status (active, completed, or all)
         #[arg(long, default_value = "active")]
         status: ItemStatusFilter,
 
-        /// Optional repository filter (`owner/repo`).
+        /// optional repository filter (`owner/repo`)
         #[arg(long)]
         repo: Option<String>,
     },
-    /// Stop watching an item and remove it from monitoring.
+    /// stop watching an item and remove it from monitoring
     Remove {
-        /// Item number, #number, owner/repo#number, or GitHub PR/issue URL to remove.
+        /// item number, #number, owner/repo#number, or github PR/issue URL to remove
         target: String,
     },
-    /// Show recent milestone events and notification delivery status.
+    /// show recent milestone events and notification delivery status
     Events {
-        /// Maximum number of recent events to return.
+        /// maximum number of recent events to return
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Trigger an immediate GitHub poll cycle and webhook outbox flush.
+    /// trigger an immediate github poll cycle and webhook outbox flush
     Poll,
 }
 
@@ -243,7 +243,7 @@ pub async fn run_client_command_with_auth(
             env!("CARGO_PKG_VERSION")
         ))
         .build()
-        .context("Failed to initialize HTTP client")?;
+        .context("failed to initialize HTTP client")?;
 
     match command {
         Commands::Serve(_) => {
@@ -258,7 +258,7 @@ pub async fn run_client_command_with_auth(
             let summary: WatchedItemSummary = response
                 .json()
                 .await
-                .context("Failed to decode watched item response from daemon")?;
+                .context("failed to decode watched item response from daemon")?;
             write_added_item(out, &summary)?;
         }
         Commands::List { status, repo } => {
@@ -273,7 +273,7 @@ pub async fn run_client_command_with_auth(
             let items: Vec<WatchedItemSummary> = response
                 .json()
                 .await
-                .context("Failed to decode item list response from daemon")?;
+                .context("failed to decode item list response from daemon")?;
             write_item_list(out, &items)?;
         }
         Commands::Remove { target } => match parse_remove_target(target)? {
@@ -281,7 +281,7 @@ pub async fn run_client_command_with_auth(
                 let url = format!("{base_url}/api/v1/items/{number}");
                 let request = client.delete(&url);
                 let _response = send_request(request, api_url, api_key).await?;
-                writeln!(out, "Removed item #{number}.")?;
+                writeln!(out, "removed item #{number}.")?;
             }
             RemoveTarget::ExplicitRepo {
                 owner,
@@ -291,7 +291,7 @@ pub async fn run_client_command_with_auth(
                 let url = format!("{base_url}/api/v1/items/{owner}/{repo}/{number}");
                 let request = client.delete(&url);
                 let _response = send_request(request, api_url, api_key).await?;
-                writeln!(out, "Removed item {owner}/{repo}#{number}.")?;
+                writeln!(out, "removed item {owner}/{repo}#{number}.")?;
             }
         },
         Commands::Events { limit } => {
@@ -301,7 +301,7 @@ pub async fn run_client_command_with_auth(
             let events: Vec<EventLogEntry> = response
                 .json()
                 .await
-                .context("Failed to decode event log response from daemon")?;
+                .context("failed to decode event log response from daemon")?;
             write_event_list(out, &events)?;
         }
         Commands::Poll => {
@@ -311,7 +311,7 @@ pub async fn run_client_command_with_auth(
             let report: PollCycleReport = response
                 .json()
                 .await
-                .context("Failed to decode poll report response from daemon")?;
+                .context("failed to decode poll report response from daemon")?;
             write_poll_report(out, &report)?;
         }
     }
@@ -328,7 +328,7 @@ async fn send_request(
         request = request.bearer_auth(key);
     }
     let response = request.send().await.map_err(|err| {
-        anyhow::anyhow!("Cannot reach nixpkgs-notifier daemon at {api_url}: {err}")
+        anyhow::anyhow!("cannot reach nixpkgs-notifier daemon at {api_url}: {err}")
     })?;
     ensure_success(response).await
 }
@@ -342,14 +342,14 @@ async fn ensure_success(response: reqwest::Response) -> anyhow::Result<reqwest::
     let code = status.as_u16();
     let bytes = response.bytes().await.unwrap_or_default();
     if let Ok(body) = serde_json::from_slice::<ApiErrorBody>(&bytes) {
-        anyhow::bail!("Daemon error (HTTP {code}): {}", body.error);
+        anyhow::bail!("daemon error (HTTP {code}): {}", body.error);
     }
 
     let fallback = String::from_utf8_lossy(&bytes).trim().to_string();
     if fallback.is_empty() {
-        anyhow::bail!("Daemon error (HTTP {code})");
+        anyhow::bail!("daemon error (HTTP {code})");
     }
-    anyhow::bail!("Daemon error (HTTP {code}): {fallback}");
+    anyhow::bail!("daemon error (HTTP {code}): {fallback}");
 }
 
 fn format_milestones_detail(milestones: &[MilestoneEvent]) -> String {
@@ -387,31 +387,31 @@ fn write_added_item(out: &mut dyn Write, summary: &WatchedItemSummary) -> std::i
     let item = &summary.item;
     writeln!(
         out,
-        "Watching {}#{} ({}): {}",
+        "watching {}#{} ({}): {}",
         item.repo, item.number, item.kind, item.title
     )?;
     match item.base_ref.as_deref() {
         Some(base) => writeln!(
             out,
-            "  Status: {} (state: {}, base: {base})",
+            "  status: {} (state: {}, base: {base})",
             item.tracking_status, item.state
         )?,
         None => writeln!(
             out,
-            "  Status: {} (state: {})",
+            "  status: {} (state: {})",
             item.tracking_status, item.state
         )?,
     }
     if !summary.target_branches.is_empty() {
         writeln!(
             out,
-            "  Target branches: {}",
+            "  target branches: {}",
             summary.target_branches.join(", ")
         )?;
     }
     writeln!(
         out,
-        "  Milestones: {}",
+        "  milestones: {}",
         format_milestones_detail(&summary.milestones)
     )?;
     writeln!(out, "  URL: {}", item.html_url)?;
@@ -420,7 +420,7 @@ fn write_added_item(out: &mut dyn Write, summary: &WatchedItemSummary) -> std::i
 
 fn write_item_list(out: &mut dyn Write, items: &[WatchedItemSummary]) -> std::io::Result<()> {
     if items.is_empty() {
-        return writeln!(out, "No watched items.");
+        return writeln!(out, "no watched items.");
     }
 
     let rows: Vec<[String; 6]> = items
@@ -438,13 +438,13 @@ fn write_item_list(out: &mut dyn Write, items: &[WatchedItemSummary]) -> std::io
         })
         .collect();
 
-    let headers = ["ITEM", "KIND", "STATE", "STATUS", "MILESTONES", "TITLE"];
+    let headers = ["item", "kind", "state", "status", "milestones", "title"];
     write_table(out, &headers, &rows)
 }
 
 fn write_event_list(out: &mut dyn Write, events: &[EventLogEntry]) -> std::io::Result<()> {
     if events.is_empty() {
-        return writeln!(out, "No recorded events.");
+        return writeln!(out, "no recorded events.");
     }
 
     let rows: Vec<[String; 5]> = events
@@ -462,14 +462,14 @@ fn write_event_list(out: &mut dyn Write, events: &[EventLogEntry]) -> std::io::R
         })
         .collect();
 
-    let headers = ["TIMESTAMP", "ITEM", "MILESTONE", "DELIVERY", "TITLE"];
+    let headers = ["timestamp", "item", "milestone", "delivery", "title"];
     write_table(out, &headers, &rows)
 }
 
 fn write_poll_report(out: &mut dyn Write, report: &PollCycleReport) -> std::io::Result<()> {
     writeln!(
         out,
-        "Poll complete: checked {} item(s), recorded {} milestone(s), sent {} notification(s), retried {} notification(s).",
+        "poll complete: checked {} item(s), recorded {} milestone(s), sent {} notification(s), retried {} notification(s).",
         report.items_checked,
         report.milestones_recorded,
         report.notifications_sent,
@@ -595,7 +595,7 @@ mod tests {
 
     #[test]
     fn parses_cli_subcommands_global_flags_and_multi_repo_options() {
-        // Global --config and --api-url work both before and after subcommands.
+        // global --config and --api-url work both before and after subcommands
         let cli_before = Cli::try_parse_from([
             "nixpkgs-notifier",
             "--config",
@@ -655,7 +655,7 @@ mod tests {
             other => panic!("expected Serve, got {other:?}"),
         }
 
-        // --config placed after `serve` and `--no-branches`.
+        // --config placed after `serve` and `--no-branches`
         let cli_after = Cli::try_parse_from([
             "nixpkgs-notifier",
             "serve",
@@ -673,7 +673,7 @@ mod tests {
             other => panic!("expected Serve, got {other:?}"),
         }
 
-        // --branches and --no-branches conflict.
+        // --branches and --no-branches conflict
         assert!(
             Cli::try_parse_from([
                 "nixpkgs-notifier",
@@ -685,7 +685,7 @@ mod tests {
             .is_err()
         );
 
-        // --notify-on-add and --no-notify-on-add map to Option<bool> and conflict with each other.
+        // --notify-on-add and --no-notify-on-add map to Option<bool> and conflict with each other
         let no_notify =
             Cli::try_parse_from(["nixpkgs-notifier", "serve", "--no-notify-on-add"]).unwrap();
         match no_notify.command {
@@ -719,7 +719,7 @@ mod tests {
             .is_err()
         );
 
-        // List with default status, explicit repo, and global flags after subcommand.
+        // list with default status, explicit repo, and global flags after subcommand
         let list_default = Cli::try_parse_from(["nixpkgs-notifier", "list"]).unwrap();
         match list_default.command {
             Commands::List { status, repo } => {
@@ -758,7 +758,7 @@ mod tests {
             other => panic!("expected List, got {other:?}"),
         }
 
-        // Remove accepts bare number, #number, owner/repo#number, and GitHub URL.
+        // remove accepts bare number, #number, owner/repo#number, and github URL
         for target_str in [
             "351234",
             "#351234",
@@ -798,8 +798,8 @@ events = ["pr_merged"]
         )
         .unwrap();
 
-        // Parse `serve --config <file>` with NO explicit `--listen` or `--poll-interval-secs`:
-        // clap must NOT inject defaults that clobber TOML or env values!
+        // parse `serve --config <file>` with no explicit `--listen` or `--poll-interval-secs`:
+        // clap must not inject defaults that clobber TOML or env values
         let parsed = Cli::try_parse_from([
             "nixpkgs-notifier",
             "serve",
@@ -834,7 +834,7 @@ events = ["pr_merged"]
             vec!["staging", "production"]
         );
 
-        // Client api_url precedence: CLI > NIXPKGS_NOTIFIER_API_URL > TOML listen/api_url > DEFAULT_API_URL.
+        // client api_url precedence: CLI > NIXPKGS_NOTIFIER_API_URL > TOML listen/api_url > DEFAULT_API_URL
         let list_with_toml = Cli::try_parse_from([
             "nixpkgs-notifier",
             "--config",
@@ -926,7 +926,7 @@ events = ["pr_merged"]
 
         let msg = err.to_string();
         assert!(
-            msg.contains("Cannot reach nixpkgs-notifier daemon"),
+            msg.contains("cannot reach nixpkgs-notifier daemon"),
             "unexpected error: {msg}"
         );
         assert!(
@@ -1112,7 +1112,7 @@ events = ["pr_merged"]
                 return (
                     StatusCode::BAD_GATEWAY,
                     Json(ApiErrorBody {
-                        error: "GitHub upstream error: HTTP 503".to_string(),
+                        error: "github upstream error: HTTP 503".to_string(),
                     }),
                 )
                     .into_response();
@@ -1145,7 +1145,7 @@ events = ["pr_merged"]
         let base_url = spawn_mock_daemon(Arc::clone(&state)).await;
         let base_url_with_slash = format!("{base_url}/");
 
-        // Empty list and empty events before adding items.
+        // empty list and empty events before adding items
         let mut out = Vec::new();
         run_client_command(
             &base_url_with_slash,
@@ -1157,16 +1157,16 @@ events = ["pr_merged"]
         )
         .await
         .unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "No watched items.\n");
+        assert_eq!(String::from_utf8(out).unwrap(), "no watched items.\n");
 
         let mut out = Vec::new();
         run_client_command(&base_url, &Commands::Events { limit: 15 }, &mut out)
             .await
             .unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "No recorded events.\n");
+        assert_eq!(String::from_utf8(out).unwrap(), "no recorded events.\n");
         assert_eq!(state.lock().unwrap().last_events_limit, Some(15));
 
-        // Add default-repo item and external-repo item.
+        // add default-repo item and external-repo item
         let mut out = Vec::new();
         run_client_command(
             &base_url_with_slash,
@@ -1179,12 +1179,12 @@ events = ["pr_merged"]
         .unwrap();
         let add_text = String::from_utf8(out).unwrap();
         assert!(
-            add_text.contains("Watching NixOS/nixpkgs#351234 (pr): hello: 2.12.1 -> 2.12.2"),
+            add_text.contains("watching NixOS/nixpkgs#351234 (pr): hello: 2.12.1 -> 2.12.2"),
             "got: {add_text}"
         );
-        assert!(add_text.contains("Status: active"), "got: {add_text}");
+        assert!(add_text.contains("status: active"), "got: {add_text}");
         assert!(
-            add_text.contains("Target branches: nixpkgs-unstable, nixos-unstable"),
+            add_text.contains("target branches: nixpkgs-unstable, nixos-unstable"),
             "got: {add_text}"
         );
         assert!(add_text.contains("pr_merged (baseline)"), "got: {add_text}");
@@ -1201,11 +1201,11 @@ events = ["pr_merged"]
         .unwrap();
         let add_hm_text = String::from_utf8(out).unwrap();
         assert!(
-            add_hm_text.contains("Watching nix-community/home-manager#5432 (pr):"),
+            add_hm_text.contains("watching nix-community/home-manager#5432 (pr):"),
             "got: {add_hm_text}"
         );
 
-        // List all items and verify `{repo}#{number}` formatting.
+        // list all items and verify `{repo}#{number}` formatting
         let mut out = Vec::new();
         run_client_command(
             &base_url,
@@ -1232,7 +1232,7 @@ events = ["pr_merged"]
         );
         assert!(state.lock().unwrap().last_repo_query.is_none());
 
-        // List filtered by `--repo nix-community/home-manager`.
+        // list filtered by `--repo nix-community/home-manager`
         let mut out = Vec::new();
         run_client_command(
             &base_url,
@@ -1252,7 +1252,7 @@ events = ["pr_merged"]
             Some("nix-community/home-manager")
         );
 
-        // Events table displays `{repo}#{number}` and dynamic `branch:...` milestone code.
+        // events table displays `{repo}#{number}` and dynamic `branch:...` milestone code
         state.lock().unwrap().events.push(sample_event_entry());
         let mut out = Vec::new();
         run_client_command(&base_url, &Commands::Events { limit: 5 }, &mut out)
@@ -1264,7 +1264,7 @@ events = ["pr_merged"]
         assert!(events_text.contains("branch:release-25.05"));
         assert!(events_text.contains("delivered"));
 
-        // Remove default-repo item by bare number -> hits DELETE /api/v1/items/351234.
+        // remove default-repo item by bare number -> hits DELETE /api/v1/items/351234
         let mut out = Vec::new();
         run_client_command(
             &base_url,
@@ -1275,9 +1275,9 @@ events = ["pr_merged"]
         )
         .await
         .unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "Removed item #351234.\n");
+        assert_eq!(String::from_utf8(out).unwrap(), "removed item #351234.\n");
 
-        // Remove explicit-repo item by GitHub URL -> hits DELETE /api/v1/items/nix-community/home-manager/5432.
+        // remove explicit-repo item by github URL -> hits DELETE /api/v1/items/nix-community/home-manager/5432
         let mut out = Vec::new();
         run_client_command(
             &base_url,
@@ -1290,10 +1290,10 @@ events = ["pr_merged"]
         .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "Removed item nix-community/home-manager#5432.\n"
+            "removed item nix-community/home-manager#5432.\n"
         );
 
-        // Removing again surfaces HTTP 404 ApiErrorBody cleanly.
+        // removing again surfaces HTTP 404 ApiErrorBody cleanly
         let mut out = Vec::new();
         let err = run_client_command(
             &base_url,
@@ -1306,10 +1306,10 @@ events = ["pr_merged"]
         .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Daemon error (HTTP 404): item nix-community/home-manager#5432 is not watched"
+            "daemon error (HTTP 404): item nix-community/home-manager#5432 is not watched"
         );
 
-        // Trigger manual poll and verify summary line formatting.
+        // trigger manual poll and verify summary line formatting
         state.lock().unwrap().poll_report = PollCycleReport {
             items_checked: 3,
             milestones_recorded: 2,
@@ -1322,7 +1322,7 @@ events = ["pr_merged"]
             .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "Poll complete: checked 3 item(s), recorded 2 milestone(s), sent 1 notification(s), retried 1 notification(s).\n"
+            "poll complete: checked 3 item(s), recorded 2 milestone(s), sent 1 notification(s), retried 1 notification(s).\n"
         );
 
         state.lock().unwrap().fail_poll = true;
@@ -1332,7 +1332,7 @@ events = ["pr_merged"]
             .unwrap_err();
         assert_eq!(
             poll_err.to_string(),
-            "Daemon error (HTTP 502): GitHub upstream error: HTTP 503"
+            "daemon error (HTTP 502): github upstream error: HTTP 503"
         );
     }
 
@@ -1385,7 +1385,7 @@ events = ["pr_merged"]
             Some(PathBuf::from("/run/secrets/daemon-key"))
         );
 
-        // Passing both --api-key and --api-key-file fails clap validation.
+        // passing both --api-key and --api-key-file fails clap validation
         assert!(
             Cli::try_parse_from([
                 "nixpkgs-notifier",
@@ -1407,7 +1407,7 @@ events = ["pr_merged"]
         }));
         let base_url = spawn_mock_daemon(Arc::clone(&state)).await;
 
-        // Unauthenticated add/poll/remove fail with HTTP 401.
+        // unauthenticated add/poll/remove fail with HTTP 401
         let mut out = Vec::new();
         let unauth_add = run_client_command(
             &base_url,
@@ -1420,7 +1420,7 @@ events = ["pr_merged"]
         .unwrap_err();
         assert_eq!(
             unauth_add.to_string(),
-            "Daemon error (HTTP 401): missing or invalid API key"
+            "daemon error (HTTP 401): missing or invalid API key"
         );
 
         let mut out = Vec::new();
@@ -1430,10 +1430,10 @@ events = ["pr_merged"]
                 .unwrap_err();
         assert_eq!(
             wrong_poll.to_string(),
-            "Daemon error (HTTP 401): missing or invalid API key"
+            "daemon error (HTTP 401): missing or invalid API key"
         );
 
-        // Unauthenticated list and events still succeed.
+        // unauthenticated list and events still succeed
         let mut out = Vec::new();
         run_client_command(
             &base_url,
@@ -1445,9 +1445,9 @@ events = ["pr_merged"]
         )
         .await
         .unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "No watched items.\n");
+        assert_eq!(String::from_utf8(out).unwrap(), "no watched items.\n");
 
-        // Authenticated add, poll, list, and remove attach Bearer header and succeed.
+        // authenticated add, poll, list, and remove attach Bearer header and succeed
         state.lock().unwrap().seen_auth_headers.clear();
         let mut out = Vec::new();
         run_client_command_with_auth(
@@ -1475,7 +1475,7 @@ events = ["pr_merged"]
         )
         .await
         .unwrap();
-        assert!(String::from_utf8(out).unwrap().contains("Poll complete:"));
+        assert!(String::from_utf8(out).unwrap().contains("poll complete:"));
 
         let mut out = Vec::new();
         run_client_command_with_auth(
@@ -1488,7 +1488,7 @@ events = ["pr_merged"]
         )
         .await
         .unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "Removed item #351234.\n");
+        assert_eq!(String::from_utf8(out).unwrap(), "removed item #351234.\n");
 
         let headers = state.lock().unwrap().seen_auth_headers.clone();
         assert_eq!(

@@ -77,7 +77,7 @@ in
     (lib.mkIf cfg.enable {
       systemd.user.services.nixpkgs-notifier = {
         Unit = {
-          Description = "Nixpkgs pull request and issue milestone notifier";
+          Description = "nixpkgs pull request and issue milestone notifier";
           After = [ "network-online.target" ];
           Wants = [ "network-online.target" ];
         };

@@ -73,7 +73,7 @@ impl DiscordWebhookNotifier {
             .user_agent(concat!("nixpkgs-notifier/", env!("CARGO_PKG_VERSION")))
             .timeout(DEFAULT_REQUEST_TIMEOUT)
             .build()
-            .context("failed to build Discord webhook HTTP client")?;
+            .context("failed to build discord webhook HTTP client")?;
 
         Ok(Self {
             client,
@@ -84,7 +84,7 @@ impl DiscordWebhookNotifier {
     pub fn from_webhook_file(path: &Path) -> anyhow::Result<Self> {
         let raw = fs::read_to_string(path).with_context(|| {
             format!(
-                "failed to read Discord webhook URL file '{}'",
+                "failed to read discord webhook URL file '{}'",
                 path.display()
             )
         })?;
@@ -99,22 +99,22 @@ impl DiscordWebhookNotifier {
 
         let kind_value = match item.kind {
             ItemKind::Pr => "PR",
-            ItemKind::Issue => "Issue",
+            ItemKind::Issue => "issue",
         };
 
         let mut fields = vec![
             json!({
-                "name": "Repository",
+                "name": "repository",
                 "value": item.repo,
                 "inline": true,
             }),
             json!({
-                "name": "Kind",
+                "name": "kind",
                 "value": kind_value,
                 "inline": true,
             }),
             json!({
-                "name": "Milestone",
+                "name": "milestone",
                 "value": event.milestone.as_code(),
                 "inline": true,
             }),
@@ -122,7 +122,7 @@ impl DiscordWebhookNotifier {
 
         if item.kind == ItemKind::Pr && is_nixpkgs_repo(&item.repo) {
             fields.push(json!({
-                "name": "Tracker",
+                "name": "tracker",
                 "value": format!(
                     "[nixpk.gs PR tracker](https://nixpk.gs/pr-tracker.html?pr={})",
                     item.number
@@ -165,7 +165,7 @@ impl Notifier for DiscordWebhookNotifier {
             .send()
             .await
             .map_err(|err| NotifyError::Retryable {
-                message: format!("Discord webhook transport error: {}", err.without_url()),
+                message: format!("discord webhook transport error: {}", err.without_url()),
                 retry_after: None,
             })?;
 
@@ -179,7 +179,7 @@ impl Notifier for DiscordWebhookNotifier {
             let body = response.text().await.unwrap_or_default();
             let retry_after = header_retry.or_else(|| parse_retry_after_body(&body));
             return Err(NotifyError::Retryable {
-                message: format_status_error("Discord webhook rate limited", status, &body),
+                message: format_status_error("discord webhook rate limited", status, &body),
                 retry_after,
             });
         }
@@ -187,13 +187,13 @@ impl Notifier for DiscordWebhookNotifier {
         let body = response.text().await.unwrap_or_default();
         if status.is_server_error() {
             return Err(NotifyError::Retryable {
-                message: format_status_error("Discord webhook server error", status, &body),
+                message: format_status_error("discord webhook server error", status, &body),
                 retry_after: None,
             });
         }
 
         Err(NotifyError::Permanent(format_status_error(
-            "Discord webhook rejected request",
+            "discord webhook rejected request",
             status,
             &body,
         )))
@@ -203,23 +203,23 @@ impl Notifier for DiscordWebhookNotifier {
 fn validate_webhook_url(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        bail!("Discord webhook URL must not be empty");
+        bail!("discord webhook URL must not be empty");
     }
     if trimmed.chars().any(char::is_whitespace) {
-        bail!("Discord webhook URL must not contain whitespace");
+        bail!("discord webhook URL must not contain whitespace");
     }
 
     let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
-        anyhow::anyhow!("Discord webhook URL is not a valid http:// or https:// URL")
+        anyhow::anyhow!("discord webhook URL is not a valid http:// or https:// URL")
     })?;
 
     match parsed.scheme() {
         "http" | "https" => {}
-        _ => bail!("Discord webhook URL must start with http:// or https://"),
+        _ => bail!("discord webhook URL must start with http:// or https://"),
     }
 
     if parsed.host_str().unwrap_or_default().is_empty() {
-        bail!("Discord webhook URL must include a host");
+        bail!("discord webhook URL must include a host");
     }
 
     Ok(trimmed.to_string())
@@ -425,7 +425,7 @@ mod tests {
 
     #[test]
     fn compute_retry_delay_clamps_explicit_retry_after_and_computes_backoff() {
-        // Explicit Retry-After is clamped to [1s, 3600s].
+        // explicit Retry-After is clamped to [1s, 3600s]
         assert_eq!(
             compute_retry_delay(1, Some(Duration::ZERO)),
             Duration::from_secs(1)
@@ -447,7 +447,7 @@ mod tests {
             Duration::from_secs(3600)
         );
 
-        // Exponential backoff: 30 * 2^(attempts.saturating_sub(1)) capped at 3600s.
+        // exponential backoff: 30 * 2^(attempts.saturating_sub(1)) capped at 3600s
         assert_eq!(compute_retry_delay(0, None), Duration::from_secs(30));
         assert_eq!(compute_retry_delay(1, None), Duration::from_secs(30));
         assert_eq!(compute_retry_delay(2, None), Duration::from_secs(60));
@@ -481,38 +481,38 @@ mod tests {
 
         let pr_desc = embed["description"].as_str().unwrap();
         assert!(pr_desc.contains("NixOS/nixpkgs#351234"));
-        assert!(pr_desc.contains("Landed in nixos-unstable"));
+        assert!(pr_desc.contains("landed in nixos-unstable"));
         assert!(pr_desc.contains("master"));
 
         let pr_fields = embed["fields"].as_array().unwrap();
         assert_eq!(pr_fields.len(), 4);
-        assert_eq!(pr_fields[0]["name"], "Repository");
+        assert_eq!(pr_fields[0]["name"], "repository");
         assert_eq!(pr_fields[0]["value"], "NixOS/nixpkgs");
-        assert_eq!(pr_fields[1]["name"], "Kind");
+        assert_eq!(pr_fields[1]["name"], "kind");
         assert_eq!(pr_fields[1]["value"], "PR");
-        assert_eq!(pr_fields[2]["name"], "Milestone");
+        assert_eq!(pr_fields[2]["name"], "milestone");
         assert_eq!(pr_fields[2]["value"], "branch:nixos-unstable");
-        assert_eq!(pr_fields[3]["name"], "Tracker");
+        assert_eq!(pr_fields[3]["name"], "tracker");
         assert_eq!(
             pr_fields[3]["value"],
             "[nixpk.gs PR tracker](https://nixpk.gs/pr-tracker.html?pr=351234)"
         );
 
-        // Case-insensitive `nixos/nixpkgs` also receives the nixpk.gs tracker link.
+        // case-insensitive `nixos/nixpkgs` also receives the nixpk.gs tracker link
         pr_item.repo = "nixos/nixpkgs".to_string();
         let lowercase_payload = build_webhook_payload(&pr_item, &event);
         let lowercase_fields = lowercase_payload["embeds"][0]["fields"].as_array().unwrap();
         assert_eq!(lowercase_fields.len(), 4);
-        assert_eq!(lowercase_fields[3]["name"], "Tracker");
+        assert_eq!(lowercase_fields[3]["name"], "tracker");
 
-        // Long embed titles truncate cleanly to 256 characters.
+        // long embed titles truncate cleanly to 256 characters
         pr_item.title = "x".repeat(300);
         let truncated_payload = build_webhook_payload(&pr_item, &event);
         let truncated_title = truncated_payload["embeds"][0]["title"].as_str().unwrap();
         assert_eq!(truncated_title.chars().count(), MAX_EMBED_TITLE_CHARS);
         assert!(truncated_title.ends_with('…'));
 
-        // NixOS/nixpkgs issues omit the PR tracker field.
+        // NixOS/nixpkgs issues omit the PR tracker field
         let issue_item = sample_issue_item();
         let issue_event = sample_event(&issue_item.repo, issue_item.number, Milestone::IssueClosed);
         let issue_payload =
@@ -532,16 +532,16 @@ mod tests {
             issue_event.reached_at.to_rfc3339()
         );
         let issue_desc = issue_embed["description"].as_str().unwrap();
-        assert!(issue_desc.contains("Issue closed"));
+        assert!(issue_desc.contains("issue closed"));
         assert!(issue_desc.contains("NixOS/nixpkgs#351235"));
 
         let issue_fields = issue_embed["fields"].as_array().unwrap();
         assert_eq!(issue_fields.len(), 3);
-        assert_eq!(issue_fields[0]["name"], "Repository");
+        assert_eq!(issue_fields[0]["name"], "repository");
         assert_eq!(issue_fields[0]["value"], "NixOS/nixpkgs");
-        assert_eq!(issue_fields[1]["name"], "Kind");
-        assert_eq!(issue_fields[1]["value"], "Issue");
-        assert_eq!(issue_fields[2]["name"], "Milestone");
+        assert_eq!(issue_fields[1]["name"], "kind");
+        assert_eq!(issue_fields[1]["value"], "issue");
+        assert_eq!(issue_fields[2]["name"], "milestone");
         assert_eq!(issue_fields[2]["value"], "issue_closed");
     }
 
@@ -572,20 +572,20 @@ mod tests {
         );
         assert_eq!(embed["color"], 0x8957E5_u64);
         let desc = embed["description"].as_str().unwrap();
-        assert!(desc.contains("Pull request merged"));
+        assert!(desc.contains("pull request merged"));
         assert!(desc.contains("nix-community/home-manager#5432"));
         assert!(desc.contains("master"));
 
         let fields = embed["fields"].as_array().unwrap();
         assert_eq!(fields.len(), 3);
-        assert_eq!(fields[0]["name"], "Repository");
+        assert_eq!(fields[0]["name"], "repository");
         assert_eq!(fields[0]["value"], "nix-community/home-manager");
-        assert_eq!(fields[1]["name"], "Kind");
+        assert_eq!(fields[1]["name"], "kind");
         assert_eq!(fields[1]["value"], "PR");
-        assert_eq!(fields[2]["name"], "Milestone");
+        assert_eq!(fields[2]["name"], "milestone");
         assert_eq!(fields[2]["value"], "pr_merged");
 
-        // Verify all 7 milestone color categories and custom branch descriptions.
+        // verify all 7 milestone color categories and custom branch descriptions
         let expected_colors = [
             (Milestone::ItemAdded, 0x58A6FF_u64),
             (Milestone::PrMerged, 0x8957E5_u64),
@@ -612,7 +612,7 @@ mod tests {
         }
         assert_eq!(distinct_colors.len(), 7);
 
-        // Additional custom branch (e.g. release-25.05) also uses teal (0x0D9488).
+        // additional custom branch (e.g. release-25.05) also uses teal (0x0D9488)
         let release_event = sample_event(
             &external_item.repo,
             external_item.number,
@@ -623,7 +623,7 @@ mod tests {
         let release_embed = &release_payload["embeds"][0];
         assert_eq!(release_embed["color"], 0x0D9488_u64);
         let release_desc = release_embed["description"].as_str().unwrap();
-        assert!(release_desc.contains("Landed in release-25.05"));
+        assert!(release_desc.contains("landed in release-25.05"));
         assert!(release_desc.contains("nix-community/home-manager#5432"));
         assert!(release_desc.contains("master"));
         assert_eq!(release_embed["fields"][2]["value"], "branch:release-25.05");
@@ -643,7 +643,7 @@ mod tests {
             notifier.webhook_url,
             "https://discord.com/api/webhooks/999/secret-value"
         );
-        // Debug representation must redact the secret webhook URL.
+        // debug representation must redact the secret webhook URL
         let debug_repr = format!("{notifier:?}");
         assert!(!debug_repr.contains("secret-value"));
 
@@ -704,19 +704,19 @@ mod tests {
         assert_eq!(embed["url"], "https://github.com/NixOS/nixpkgs/pull/351234");
         let desc = embed["description"].as_str().unwrap();
         assert!(desc.contains("NixOS/nixpkgs#351234"));
-        assert!(desc.contains("Landed in nixos-unstable"));
+        assert!(desc.contains("landed in nixos-unstable"));
         assert!(desc.contains("master"));
         assert_eq!(embed["timestamp"], event.reached_at.to_rfc3339());
 
         let fields = embed["fields"].as_array().unwrap();
         assert_eq!(fields.len(), 4);
-        assert_eq!(fields[0]["name"], "Repository");
+        assert_eq!(fields[0]["name"], "repository");
         assert_eq!(fields[0]["value"], "NixOS/nixpkgs");
-        assert_eq!(fields[1]["name"], "Kind");
+        assert_eq!(fields[1]["name"], "kind");
         assert_eq!(fields[1]["value"], "PR");
-        assert_eq!(fields[2]["name"], "Milestone");
+        assert_eq!(fields[2]["name"], "milestone");
         assert_eq!(fields[2]["value"], "branch:nixos-unstable");
-        assert_eq!(fields[3]["name"], "Tracker");
+        assert_eq!(fields[3]["name"], "tracker");
         assert_eq!(
             fields[3]["value"],
             "[nixpk.gs PR tracker](https://nixpk.gs/pr-tracker.html?pr=351234)"
@@ -725,7 +725,7 @@ mod tests {
 
     #[tokio::test]
     async fn handles_429_with_retry_after_header_and_json_body() {
-        // Case 1: Retry-After header (integer seconds).
+        // case 1: Retry-After header (integer seconds)
         let header_app = Router::new().route(
             WEBHOOK_PATH,
             post(|| async {
@@ -756,7 +756,7 @@ mod tests {
             } if d == Duration::from_secs(7)
         ));
 
-        // Case 2: Retry-After float header.
+        // case 2: Retry-After float header
         let float_header_app = Router::new().route(
             WEBHOOK_PATH,
             post(|| async {
@@ -779,7 +779,7 @@ mod tests {
             } if d == Duration::from_millis(2250)
         ));
 
-        // Case 3: JSON body {"retry_after": <seconds_float>} without Retry-After header.
+        // case 3: JSON body {"retry_after": <seconds_float>} without Retry-After header
         let body_app = Router::new().route(
             WEBHOOK_PATH,
             post(|| async {
@@ -810,7 +810,7 @@ mod tests {
         let item = sample_external_pr_item();
         let event = sample_event(&item.repo, item.number, Milestone::branch("production"));
 
-        // HTTP 503 -> Retryable with retry_after: None.
+        // HTTP 503 -> Retryable with retry_after: None
         let app_503 = Router::new().route(
             WEBHOOK_PATH,
             post(|| async { (AxumStatusCode::SERVICE_UNAVAILABLE, "upstream unavailable") }),
@@ -829,7 +829,7 @@ mod tests {
             } if message.contains("503")
         ));
 
-        // HTTP 400 -> Permanent.
+        // HTTP 400 -> Permanent
         let app_400 = Router::new().route(
             WEBHOOK_PATH,
             post(|| async {
@@ -850,7 +850,7 @@ mod tests {
             NotifyError::Permanent(ref message) if message.contains("400")
         ));
 
-        // Transport failure (closed local port) -> Retryable without leaking secret token.
+        // transport failure (closed local port) -> Retryable without leaking secret token
         let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_addr = closed_listener.local_addr().unwrap();
         drop(closed_listener);

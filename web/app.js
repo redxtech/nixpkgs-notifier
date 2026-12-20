@@ -7,33 +7,33 @@ const REPO_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
 
 const MILESTONE_META = {
   item_added: {
-    label: "Added",
-    detail: "Added to watch list (item_added)",
+    label: "added",
+    detail: "added to watch list (item_added)",
     badgeClass: "ms-item_added",
   },
   pr_merged: {
-    label: "Merged",
-    detail: "Pull request merged (pr_merged)",
+    label: "merged",
+    detail: "pull request merged (pr_merged)",
     badgeClass: "ms-pr_merged",
   },
   pr_nixpkgs_unstable: {
     label: "nixpkgs-unstable",
-    detail: "Landed in nixpkgs-unstable (pr_nixpkgs_unstable)",
+    detail: "landed in nixpkgs-unstable (pr_nixpkgs_unstable)",
     badgeClass: "ms-pr_nixpkgs_unstable",
   },
   pr_nixos_unstable: {
     label: "nixos-unstable",
-    detail: "Landed in nixos-unstable (pr_nixos_unstable)",
+    detail: "landed in nixos-unstable (pr_nixos_unstable)",
     badgeClass: "ms-pr_nixos_unstable",
   },
   pr_closed: {
-    label: "Closed (unmerged)",
-    detail: "Pull request closed without merge (pr_closed)",
+    label: "closed (unmerged)",
+    detail: "pull request closed without merge (pr_closed)",
     badgeClass: "ms-pr_closed",
   },
   issue_closed: {
-    label: "Issue closed",
-    detail: "Issue closed (issue_closed)",
+    label: "issue closed",
+    detail: "issue closed (issue_closed)",
     badgeClass: "ms-issue_closed",
   },
 };
@@ -51,7 +51,7 @@ function describeMilestone(rawCode) {
     }
     return {
       label,
-      detail: `Landed in ${branch} (${code})`,
+      detail: `landed in ${branch} (${code})`,
       badgeClass,
     };
   }
@@ -60,27 +60,27 @@ function describeMilestone(rawCode) {
   }
   return {
     label: code || "unknown",
-    detail: code || "Milestone event",
+    detail: code || "milestone event",
     badgeClass: "ms-unknown",
   };
 }
 
 const DELIVERY_META = {
   delivered: {
-    label: "Delivered",
-    detail: "Webhook delivered (delivered)",
+    label: "delivered",
+    detail: "webhook delivered (delivered)",
   },
   pending: {
-    label: "Pending",
-    detail: "Queued for webhook delivery (pending)",
+    label: "pending",
+    detail: "queued for webhook delivery (pending)",
   },
   skipped_baseline: {
-    label: "Baseline",
-    detail: "Recorded at watch time. No notification sent (skipped_baseline).",
+    label: "baseline",
+    detail: "recorded at watch time. no notification sent (skipped_baseline).",
   },
   skipped_disabled: {
-    label: "Muted",
-    detail: "Notification disabled by event filter (skipped_disabled)",
+    label: "muted",
+    detail: "notification disabled by event filter (skipped_disabled)",
   },
 };
 
@@ -145,7 +145,7 @@ const dom = {
 };
 
 /**
- * Create a DOM element safely using standard DOM APIs.
+ * create a DOM element safely using standard DOM APIs
  */
 function el(tag, attrs = null, children = null) {
   const node = document.createElement(tag);
@@ -197,8 +197,8 @@ function appendChildren(parent, children) {
 }
 
 /**
- * Validate external URLs before assigning to an anchor href.
- * Rejects any scheme other than http:// or https://.
+ * validate external URLs before assigning to an anchor href
+ * rejects any scheme other than http:// or https://
  */
 function safeExternalUrl(rawUrl) {
   if (typeof rawUrl !== "string") {
@@ -241,7 +241,7 @@ function pluralize(count, singular, plural = `${singular}s`) {
 }
 
 function formatKindLabel(kind) {
-  return kind === "issue" ? "Issue" : "PR";
+  return kind === "issue" ? "issue" : "PR";
 }
 
 function getActiveDefaultRepo() {
@@ -443,11 +443,11 @@ function renderApiKeyControl() {
   dom.apiKeyBtn.hidden = !shouldShow;
   dom.apiKeyBtn.classList.toggle("is-set", keyPresent);
   if (dom.apiKeyBtnLabel) {
-    dom.apiKeyBtnLabel.textContent = keyPresent ? "API Key Set" : "API Key";
+    dom.apiKeyBtnLabel.textContent = keyPresent ? "API key set" : "API key";
   }
   dom.apiKeyBtn.title = keyPresent
-    ? "Update or clear the stored API key"
-    : "Set the server API key";
+    ? "update or clear the stored API key"
+    : "set the server API key";
 }
 
 function isApiKeyDialogOpen() {
@@ -486,19 +486,19 @@ function openApiKeyDialog({ mode = "manual" } = {}) {
   if (dom.apiKeyDialogMessage) {
     if (mode === "rejected") {
       dom.apiKeyDialogMessage.textContent =
-        "The server rejected the API key. Enter a valid key to continue.";
+        "the server rejected the API key. enter a valid key to continue.";
       dom.apiKeyDialogMessage.className = "api-key-dialog-message is-error";
     } else if (mode === "required") {
       dom.apiKeyDialogMessage.textContent =
-        "This server requires an API key for changes. Enter the server API key to continue.";
+        "this server requires an API key for changes. enter the server API key to continue.";
       dom.apiKeyDialogMessage.className = "api-key-dialog-message is-notice";
     } else if (keyPresent) {
       dom.apiKeyDialogMessage.textContent =
-        "Update the stored server API key, or clear it from this browser.";
+        "update the stored server API key, or clear it from this browser.";
       dom.apiKeyDialogMessage.className = "api-key-dialog-message";
     } else {
       dom.apiKeyDialogMessage.textContent =
-        "Enter the server API key to add, remove, or poll watched items.";
+        "enter the server API key to add, remove, or poll watched items.";
       dom.apiKeyDialogMessage.className = "api-key-dialog-message";
     }
   }
@@ -510,8 +510,8 @@ function openApiKeyDialog({ mode = "manual" } = {}) {
   if (dom.apiKeyInput) {
     dom.apiKeyInput.value = "";
     dom.apiKeyInput.placeholder = keyPresent
-      ? "Enter new API key"
-      : "Enter API key";
+      ? "enter new API key"
+      : "enter API key";
   }
 
   if (!isApiKeyDialogOpen()) {
@@ -571,8 +571,8 @@ function handleApiKeyFormSubmit(event) {
   if (!candidate) {
     showApiKeyInlineError(
       hasStoredApiKey()
-        ? "Enter a new API key, or select Clear Key to remove the stored key."
-        : "Enter an API key before you save."
+        ? "enter a new API key, or select clear key to remove the stored key."
+        : "enter an API key before you save."
     );
     if (dom.apiKeyInput) {
       dom.apiKeyInput.focus();
@@ -594,7 +594,7 @@ function handleApiKeyFormSubmit(event) {
       dom.statusBanner,
       dom.statusBannerText,
       "info",
-      "Saved the API key in this browser."
+      "saved the API key in this browser."
     );
   }
 }
@@ -608,12 +608,12 @@ function handleApiKeyClear() {
     dom.statusBanner,
     dom.statusBannerText,
     "info",
-    "Cleared the stored API key from this browser."
+    "cleared the stored API key from this browser."
   );
 }
 
 async function parseErrorMessage(response) {
-  const fallback = `Request failed (HTTP ${response.status}).`;
+  const fallback = `request failed (HTTP ${response.status}).`;
   try {
     const text = await response.text();
     if (!text) {
@@ -673,15 +673,15 @@ async function requestJson(url, options = {}) {
 function setHealthIndicator(isHealthy) {
   if (isHealthy) {
     dom.healthBadge.className = "health-badge is-online";
-    dom.healthText.textContent = "Daemon online";
+    dom.healthText.textContent = "daemon online";
   } else {
     dom.healthBadge.className = "health-badge is-offline";
-    dom.healthText.textContent = "Daemon unreachable";
+    dom.healthText.textContent = "daemon unreachable";
   }
 }
 
 function updateLastSyncedTimestamp(date) {
-  dom.lastSynced.textContent = `Last synced ${syncClockFormatter.format(date)}`;
+  dom.lastSynced.textContent = `last synced ${syncClockFormatter.format(date)}`;
   dom.lastSynced.title = formatUtcTimestamp(date.toISOString());
 }
 
@@ -703,13 +703,13 @@ function renderConfigSection() {
   const defaultRepo = getActiveDefaultRepo();
   if (dom.defaultRepoChip) {
     dom.defaultRepoChip.textContent = defaultRepo;
-    dom.defaultRepoChip.title = `Default repository for bare item numbers: ${defaultRepo}`;
+    dom.defaultRepoChip.title = `default repository for bare item numbers: ${defaultRepo}`;
   }
   if (dom.ingestDefaultRepo) {
     dom.ingestDefaultRepo.textContent = defaultRepo;
   }
   if (dom.ingestInput) {
-    dom.ingestInput.placeholder = `351234 (in ${defaultRepo}), owner/repo#42, or GitHub URL`;
+    dom.ingestInput.placeholder = `351234 (in ${defaultRepo}), owner/repo#42, or github URL`;
   }
 
   if (!dom.configSummaryChip) {
@@ -759,7 +759,7 @@ function renderConfigSection() {
       }`;
     }),
   ];
-  dom.configSummaryChip.title = `Configured repository rules — ${ruleTooltips.join(" • ")}`;
+  dom.configSummaryChip.title = `configured repository rules — ${ruleTooltips.join(" • ")}`;
   dom.configSummaryChip.hidden = false;
 }
 
@@ -815,13 +815,13 @@ async function refreshDashboard({ silent = false } = {}) {
     setHealthIndicator(healthOk || (dataLoaded && !firstError));
 
     if (firstError) {
-      state.loadError = firstError.message || "Could not contact the daemon.";
+      state.loadError = firstError.message || "could not contact the daemon.";
       if (!silent) {
         showBanner(
           dom.statusBanner,
           dom.statusBannerText,
           "error",
-          `Could not refresh data: ${state.loadError}`
+          `could not refresh data: ${state.loadError}`
         );
       }
     } else {
@@ -872,26 +872,26 @@ function itemMatchesSearch(item, rawQuery) {
 
 function describeMilestoneOutcome(ev) {
   if (ev.is_baseline || ev.delivery_status === "skipped_baseline") {
-    return "Baseline (recorded when added, no notification sent)";
+    return "baseline (recorded when added, no notification sent)";
   }
   if (ev.delivery_status === "skipped_disabled") {
-    return "Muted (notification disabled by event filter)";
+    return "muted (notification disabled by event filter)";
   }
   if (ev.delivery_status === "delivered") {
     return ev.delivered_at
-      ? `Notified at ${formatUtcTimestamp(ev.delivered_at)}`
-      : "Notified";
+      ? `notified at ${formatUtcTimestamp(ev.delivered_at)}`
+      : "notified";
   }
   if (ev.delivery_status === "pending") {
     return ev.last_error
-      ? `Notification pending (last error: ${ev.last_error})`
-      : "Notification pending";
+      ? `notification pending (last error: ${ev.last_error})`
+      : "notification pending";
   }
-  return String(ev.delivery_status || "Recorded");
+  return String(ev.delivery_status || "recorded");
 }
 
 function buildReachedStageTitle(label, ev) {
-  return `${label} — Reached ${formatUtcTimestamp(ev.reached_at)} • ${describeMilestoneOutcome(ev)}`;
+  return `${label} — reached ${formatUtcTimestamp(ev.reached_at)} • ${describeMilestoneOutcome(ev)}`;
 }
 
 function stageSubtagForEvent(ev) {
@@ -979,38 +979,38 @@ function renderMilestonePipeline(item) {
 
     nodes.push(
       buildPipelineStage({
-        label: "Open",
+        label: "open",
         statusClass: isClosed ? "is-past" : "is-current",
         indicator: isClosed ? "✓" : "●",
-        title: isClosed ? "Issue opened before closure" : "Issue is open",
+        title: isClosed ? "issue opened before closure" : "issue is open",
       }),
       buildArrow(),
       closedEvent
         ? buildPipelineStage({
-            label: "Closed",
+            label: "closed",
             statusClass: "is-reached",
             toneClass: "tone-issue",
             indicator: "✓",
-            title: buildReachedStageTitle("Closed", closedEvent),
+            title: buildReachedStageTitle("closed", closedEvent),
             subtag: stageSubtagForEvent(closedEvent),
           })
         : buildPipelineStage({
-            label: "Closed",
+            label: "closed",
             statusClass: isClosed ? "is-reached" : "is-pending",
             toneClass: isClosed ? "tone-issue" : "",
             indicator: isClosed ? "✓" : "○",
-            title: isClosed ? "Closed" : "Closed — Waiting for issue closure",
+            title: isClosed ? "closed" : "closed — waiting for issue closure",
           })
     );
   } else if (byMilestone.has("pr_closed")) {
     const closedPrEvent = byMilestone.get("pr_closed");
     nodes.push(
       buildPipelineStage({
-        label: "Closed (unmerged)",
+        label: "closed (unmerged)",
         statusClass: "is-reached",
         toneClass: "tone-unmerged",
         indicator: "✕",
-        title: buildReachedStageTitle("Closed (unmerged)", closedPrEvent),
+        title: buildReachedStageTitle("closed (unmerged)", closedPrEvent),
         subtag: stageSubtagForEvent(closedPrEvent),
       })
     );
@@ -1019,7 +1019,7 @@ function renderMilestonePipeline(item) {
     item.target_branches.length > 0
   ) {
     const stages = [
-      { key: "pr_merged", label: "Merged", tone: "tone-teal" },
+      { key: "pr_merged", label: "merged", tone: "tone-teal" },
       ...item.target_branches.map((rawBranch, branchIndex) => {
         const branchName = String(rawBranch);
         return {
@@ -1052,13 +1052,13 @@ function renderMilestonePipeline(item) {
             label: stage.label,
             statusClass: "is-pending",
             indicator: "○",
-            title: `${stage.label} — Not reached yet`,
+            title: `${stage.label} — not reached yet`,
           })
         );
       }
     });
   } else {
-    const stageLabel = item.base_ref ? `Merged (${item.base_ref})` : "Merged";
+    const stageLabel = item.base_ref ? `merged (${item.base_ref})` : "merged";
     const mergedEvent = byMilestone.get("pr_merged");
     if (mergedEvent) {
       nodes.push(
@@ -1077,7 +1077,7 @@ function renderMilestonePipeline(item) {
           label: stageLabel,
           statusClass: "is-pending",
           indicator: "○",
-          title: `${stageLabel} — Waiting for merge`,
+          title: `${stageLabel} — waiting for merge`,
         })
       );
     }
@@ -1087,7 +1087,7 @@ function renderMilestonePipeline(item) {
     "div",
     {
       className: "pipeline",
-      "aria-label": "Milestone progress",
+      "aria-label": "milestone progress",
     },
     nodes
   );
@@ -1114,8 +1114,8 @@ function renderItemCard(item) {
     type: "button",
     className: "btn btn-remove",
     disabled: isRemoving,
-    "aria-label": `Remove ${itemRef}`,
-    textContent: isRemoving ? "Removing..." : "Remove",
+    "aria-label": `remove ${itemRef}`,
+    textContent: isRemoving ? "removing..." : "remove",
     onClick: () => handleRemoveItem(item),
   });
 
@@ -1126,7 +1126,7 @@ function renderItemCard(item) {
       "span",
       {
         className: `meta-pill state-pill ${isOpen ? "state-open" : "state-closed"}`,
-        title: `GitHub state: ${stateLabel}`,
+        title: `github state: ${stateLabel}`,
       },
       [
         el("span", { className: "state-dot", "aria-hidden": "true" }),
@@ -1139,7 +1139,7 @@ function renderItemCard(item) {
     metaNodes.push(
       el("span", {
         className: "meta-pill branch-pill",
-        title: `Target base branch: ${item.base_ref}`,
+        title: `target base branch: ${item.base_ref}`,
         textContent: `base:${item.base_ref}`,
       })
     );
@@ -1160,7 +1160,7 @@ function renderItemCard(item) {
           )}`,
           target: "_blank",
           rel: "noopener noreferrer",
-          title: `Merge commit ${fullSha}`,
+          title: `merge commit ${fullSha}`,
           textContent: shortSha,
         })
       );
@@ -1168,7 +1168,7 @@ function renderItemCard(item) {
       metaNodes.push(
         el("span", {
           className: "meta-pill sha-pill",
-          title: `Merge commit ${fullSha}`,
+          title: `merge commit ${fullSha}`,
           textContent: shortSha,
         })
       );
@@ -1185,7 +1185,7 @@ function renderItemCard(item) {
           href: trackerHref,
           target: "_blank",
           rel: "noopener noreferrer",
-          title: `Open ${itemRef} on nixpk.gs PR tracker`,
+          title: `open ${itemRef} on nixpk.gs PR tracker`,
         },
         [
           el("span", { textContent: "nixpk.gs tracker" }),
@@ -1214,7 +1214,7 @@ function renderEmptyItemsState({ activeCount, completedCount, totalCount }) {
     return el("div", { className: "empty-state" }, [
       el("p", {
         className: "empty-title",
-        textContent: "Could not load watched items",
+        textContent: "could not load watched items",
       }),
       el("p", {
         className: "empty-body",
@@ -1227,12 +1227,12 @@ function renderEmptyItemsState({ activeCount, completedCount, totalCount }) {
     return el("div", { className: "empty-state" }, [
       el("p", {
         className: "empty-title",
-        textContent: "No matching items",
+        textContent: "no matching items",
       }),
       el("p", {
         className: "empty-body",
         textContent:
-          "No watched items in this tab match your filter. Clear the filter or select another tab.",
+          "no watched items in this tab match your filter. clear the filter or select another tab.",
       }),
     ]);
   }
@@ -1241,12 +1241,12 @@ function renderEmptyItemsState({ activeCount, completedCount, totalCount }) {
     return el("div", { className: "empty-state" }, [
       el("p", {
         className: "empty-title",
-        textContent: "No watched items yet",
+        textContent: "no watched items yet",
       }),
       el("p", {
         className: "empty-body",
         textContent:
-          "Submit a pull request or issue above to track its milestones.",
+          "submit a pull request or issue above to track its milestones.",
       }),
     ]);
   }
@@ -1255,12 +1255,12 @@ function renderEmptyItemsState({ activeCount, completedCount, totalCount }) {
     return el("div", { className: "empty-state" }, [
       el("p", {
         className: "empty-title",
-        textContent: "No active items",
+        textContent: "no active items",
       }),
       el("p", {
         className: "empty-body",
         textContent:
-          "All watched items reached their final milestone. Select Completed to view finished items.",
+          "all watched items reached their final milestone. select completed to view finished items.",
       }),
     ]);
   }
@@ -1268,12 +1268,12 @@ function renderEmptyItemsState({ activeCount, completedCount, totalCount }) {
   return el("div", { className: "empty-state" }, [
     el("p", {
       className: "empty-title",
-      textContent: "No completed items",
+      textContent: "no completed items",
     }),
     el("p", {
       className: "empty-body",
       textContent:
-        "Active items move here after they close, merge without tracked branches, or reach every target branch.",
+        "active items move here after they close, merge without tracked branches, or reach every target branch.",
     }),
   ]);
 }
@@ -1343,7 +1343,7 @@ function renderEventRow(entry) {
     ? DELIVERY_META[deliveryCode]
     : {
         label: deliveryCode || "unknown",
-        detail: deliveryCode || "Delivery status",
+        detail: deliveryCode || "delivery status",
       };
   const deliveryBadgeClass = hasKnownDelivery
     ? `dl-${deliveryCode}`
@@ -1351,7 +1351,7 @@ function renderEventRow(entry) {
 
   let deliveryTitle = deliveryInfo.detail;
   if (deliveryCode === "delivered" && entry.delivered_at) {
-    deliveryTitle = `${deliveryInfo.detail} • Sent ${formatUtcTimestamp(entry.delivered_at)}`;
+    deliveryTitle = `${deliveryInfo.detail} • sent ${formatUtcTimestamp(entry.delivered_at)}`;
   }
 
   const deliveryBadges = [
@@ -1370,7 +1370,7 @@ function renderEventRow(entry) {
       el("span", {
         className: "error-badge",
         title: entry.last_error,
-        textContent: "! Delivery error",
+        textContent: "! delivery error",
       })
     );
   }
@@ -1436,12 +1436,12 @@ function renderEventsSection() {
   if (count === 0) {
     const emptyTitle =
       !state.hasLoadedOnce && state.loadError
-        ? "Could not load milestone events"
-        : "No milestone events yet";
+        ? "could not load milestone events"
+        : "no milestone events yet";
     const emptyBody =
       !state.hasLoadedOnce && state.loadError
         ? state.loadError
-        : "Milestone transitions and webhook delivery records appear here as watched items progress.";
+        : "milestone transitions and webhook delivery records appear here as watched items progress.";
 
     dom.eventsContainer.replaceChildren(
       el("div", { className: "empty-state" }, [
@@ -1454,10 +1454,10 @@ function renderEventsSection() {
 
   const thead = el("thead", null, [
     el("tr", null, [
-      el("th", { scope: "col", textContent: "Timestamp" }),
-      el("th", { scope: "col", textContent: "Item" }),
-      el("th", { scope: "col", textContent: "Milestone" }),
-      el("th", { scope: "col", textContent: "Delivery" }),
+      el("th", { scope: "col", textContent: "timestamp" }),
+      el("th", { scope: "col", textContent: "item" }),
+      el("th", { scope: "col", textContent: "milestone" }),
+      el("th", { scope: "col", textContent: "delivery" }),
     ]),
   ]);
 
@@ -1487,7 +1487,7 @@ async function submitWatchItem(rawValue) {
 
   state.isSubmitting = true;
   dom.ingestSubmit.disabled = true;
-  dom.ingestSubmit.textContent = "Adding...";
+  dom.ingestSubmit.textContent = "adding...";
 
   try {
     const { status, data } = await requestJson("/api/v1/items", {
@@ -1508,14 +1508,14 @@ async function submitWatchItem(rawValue) {
         dom.ingestFeedback,
         dom.ingestFeedbackText,
         "success",
-        `Added ${kindLabel} ${itemRef}: ${data.title}${completedNote}`
+        `added ${kindLabel} ${itemRef}: ${data.title}${completedNote}`
       );
     } else {
       showBanner(
         dom.ingestFeedback,
         dom.ingestFeedbackText,
         "info",
-        `Already watched: ${kindLabel} ${itemRef} (${data.title})${completedNote}.`
+        `already watched: ${kindLabel} ${itemRef} (${data.title})${completedNote}.`
       );
     }
 
@@ -1536,12 +1536,12 @@ async function submitWatchItem(rawValue) {
       dom.ingestFeedback,
       dom.ingestFeedbackText,
       "error",
-      err.message || "Could not add item."
+      err.message || "could not add item."
     );
   } finally {
     state.isSubmitting = false;
     dom.ingestSubmit.disabled = false;
-    dom.ingestSubmit.textContent = "Watch";
+    dom.ingestSubmit.textContent = "watch";
   }
 }
 
@@ -1557,7 +1557,7 @@ async function handleIngestSubmit(event) {
       dom.ingestFeedback,
       dom.ingestFeedbackText,
       "error",
-      "Enter a number, owner/repo#number, or a GitHub pull request or issue URL."
+      "enter a number, owner/repo#number, or a github pull request or issue URL."
     );
     dom.ingestInput.focus();
     return;
@@ -1609,7 +1609,7 @@ async function handleRemoveItem(item) {
       dom.statusBanner,
       dom.statusBannerText,
       "info",
-      `Removed ${itemRef} from watched items.`
+      `removed ${itemRef} from watched items.`
     );
 
     await refreshDashboard({ silent: true });
@@ -1627,7 +1627,7 @@ async function handleRemoveItem(item) {
       dom.statusBanner,
       dom.statusBannerText,
       "error",
-      `Could not remove ${itemRef}: ${err.message || "Request failed."}`
+      `could not remove ${itemRef}: ${err.message || "request failed."}`
     );
   }
 }
@@ -1649,7 +1649,7 @@ async function handleManualPoll() {
   dom.pollBtn.disabled = true;
   dom.pollBtn.classList.add("is-polling");
   dom.pollBtn.setAttribute("aria-busy", "true");
-  dom.pollBtnLabel.textContent = "Polling...";
+  dom.pollBtnLabel.textContent = "polling...";
 
   try {
     const { data } = await requestJson("/api/v1/poll", {
@@ -1662,12 +1662,12 @@ async function handleManualPoll() {
     const retried = Number(data?.notifications_retried ?? 0);
 
     let summary =
-      `Poll complete. Checked ${checked} ${pluralize(checked, "item")}, ` +
+      `poll complete. checked ${checked} ${pluralize(checked, "item")}, ` +
       `recorded ${recorded} ${pluralize(recorded, "milestone")}, ` +
       `and sent ${sent} ${pluralize(sent, "notification")}.`;
 
     if (retried > 0) {
-      summary += ` Retried ${retried} pending ${pluralize(retried, "notification")}.`;
+      summary += ` retried ${retried} pending ${pluralize(retried, "notification")}.`;
     }
 
     showBanner(dom.statusBanner, dom.statusBannerText, "success", summary);
@@ -1684,7 +1684,7 @@ async function handleManualPoll() {
       dom.statusBanner,
       dom.statusBannerText,
       "error",
-      `Poll failed: ${err.message || "Request failed."}`
+      `poll failed: ${err.message || "request failed."}`
     );
     await refreshHealth();
   } finally {
@@ -1692,7 +1692,7 @@ async function handleManualPoll() {
     dom.pollBtn.disabled = false;
     dom.pollBtn.classList.remove("is-polling");
     dom.pollBtn.removeAttribute("aria-busy");
-    dom.pollBtnLabel.textContent = "Poll Now";
+    dom.pollBtnLabel.textContent = "poll now";
   }
 }
 

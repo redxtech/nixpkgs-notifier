@@ -19,13 +19,13 @@ const GITHUB_API_VERSION_VALUE: &str = "2022-11-28";
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum GitHubError {
-    #[error("GitHub item not found: {0}")]
+    #[error("github item not found: {0}")]
     NotFound(String),
-    #[error("GitHub API rate limit exceeded: {0}")]
+    #[error("github API rate limit exceeded: {0}")]
     RateLimited(String),
-    #[error("GitHub authentication failed: {0}")]
+    #[error("github authentication failed: {0}")]
     Unauthorized(String),
-    #[error("GitHub request error: {0}")]
+    #[error("github request error: {0}")]
     Http(String),
 }
 
@@ -111,11 +111,11 @@ impl GitHubClient {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
                     return Err(GitHubError::Http(
-                        "GitHub token must not be empty".to_string(),
+                        "github token must not be empty".to_string(),
                     ));
                 }
                 HeaderValue::from_str(&format!("Bearer {trimmed}")).map_err(|err| {
-                    GitHubError::Http(format!("invalid GitHub token header value: {err}"))
+                    GitHubError::Http(format!("invalid github token header value: {err}"))
                 })?;
                 Some(trimmed.to_string())
             }
@@ -143,14 +143,14 @@ impl GitHubClient {
             Some(path) => {
                 let contents = std::fs::read_to_string(path).map_err(|err| {
                     GitHubError::Http(format!(
-                        "failed to read GitHub token file '{}': {err}",
+                        "failed to read github token file '{}': {err}",
                         path.display()
                     ))
                 })?;
                 let trimmed = contents.trim();
                 if trimmed.is_empty() {
                     return Err(GitHubError::Http(format!(
-                        "GitHub token file '{}' is empty",
+                        "github token file '{}' is empty",
                         path.display()
                     )));
                 }
@@ -232,14 +232,14 @@ fn normalize_api_root(raw: &str) -> Result<String, GitHubError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(GitHubError::Http(
-            "GitHub API root URL must not be empty".to_string(),
+            "github API root URL must not be empty".to_string(),
         ));
     }
 
     let normalized = if let Some((scheme, rest)) = trimmed.split_once("://") {
         if scheme.is_empty() {
             return Err(GitHubError::Http(format!(
-                "invalid GitHub API root URL '{raw}'"
+                "invalid github API root URL '{raw}'"
             )));
         }
         let (authority, path) = match rest.find('/') {
@@ -248,7 +248,7 @@ fn normalize_api_root(raw: &str) -> Result<String, GitHubError> {
         };
         if authority.is_empty() {
             return Err(GitHubError::Http(format!(
-                "invalid GitHub API root URL '{raw}'"
+                "invalid github API root URL '{raw}'"
             )));
         }
         let clean_path = strip_legacy_repo_suffix(path);
@@ -258,7 +258,7 @@ fn normalize_api_root(raw: &str) -> Result<String, GitHubError> {
         let stripped = strip_legacy_repo_suffix(without_slashes);
         if stripped.is_empty() || stripped.ends_with(':') {
             return Err(GitHubError::Http(format!(
-                "invalid GitHub API root URL '{raw}'"
+                "invalid github API root URL '{raw}'"
             )));
         }
         stripped.to_string()
@@ -303,8 +303,8 @@ fn validate_commit_ref(raw: &str) -> Result<&str, GitHubError> {
     Ok(sha)
 }
 
-/// Percent-encode all bytes outside RFC 3986 unreserved characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
-/// Notably encodes `/` as `%2F`, `?` as `%3F`, `#` as `%23`, and `%` as `%25`.
+/// percent-encode all bytes outside RFC 3986 unreserved characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`)
+/// notably encodes `/` as `%2F`, `?` as `%3F`, `#` as `%23`, and `%` as `%25`
 fn percent_encode_component(input: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
@@ -542,7 +542,7 @@ impl GitHubApi for GitHubClient {
             "behind" | "identical" => Ok(true),
             "ahead" | "diverged" => Ok(false),
             other => Err(GitHubError::Http(format!(
-                "unexpected GitHub compare status '{other}'"
+                "unexpected github compare status '{other}'"
             ))),
         }
     }
@@ -1027,8 +1027,8 @@ mod tests {
         let state = Arc::new(MockServerState::default());
         let server_root = spawn_mock_github(Arc::clone(&state)).await;
 
-        // Pass a legacy `/repos/NixOS/nixpkgs/` URL and verify the client strips it
-        // and successfully queries both `NixOS/nixpkgs` and `nix-community/home-manager`.
+        // pass a legacy `/repos/NixOS/nixpkgs/` URL and verify the client strips it
+        // and successfully queries both `NixOS/nixpkgs` and `nix-community/home-manager`
         let legacy_url = format!("{server_root}/repos/NixOS/nixpkgs/");
         let client = GitHubClient::new(legacy_url, None).unwrap();
         assert_eq!(client.api_root, server_root);
@@ -1161,7 +1161,7 @@ mod tests {
 
         let requests = state.requests.lock().unwrap();
         assert_eq!(requests.len(), 6);
-        // `fetch_branch_head` keeps `/` segment separators while percent-encoding special chars per segment.
+        // `fetch_branch_head` keeps `/` segment separators while percent-encoding special chars per segment
         assert_eq!(
             requests[0].raw_path,
             "/repos/nix-community/home-manager/git/ref/heads/release/2.0"
@@ -1174,7 +1174,7 @@ mod tests {
             requests[2].raw_path,
             "/repos/nix-community/home-manager/git/ref/heads/feat/c%2B%2B%231"
         );
-        // `is_commit_in_branch` encodes `/` as `%2F` inside `/compare/{basehead}`.
+        // `is_commit_in_branch` encodes `/` as `%2F` inside `/compare/{basehead}`
         assert_eq!(
             requests[3].raw_path,
             "/repos/nix-community/home-manager/compare/release%2F2.0...sha-behind"
@@ -1386,19 +1386,19 @@ mod tests {
             assert_eq!(requests[0].raw_path, "/repos/NixOS/nixpkgs/issues/101");
         }
 
-        // Empty token string returns GitHubError::Http.
+        // empty token string returns GitHubError::Http
         assert!(matches!(
             GitHubClient::new(&server_root, Some("   ".to_string())),
             Err(GitHubError::Http(_))
         ));
 
-        // Empty token file returns GitHubError::Http.
+        // empty token file returns GitHubError::Http
         let mut empty_file = NamedTempFile::new().unwrap();
         writeln!(empty_file, "   ").unwrap();
         let empty_err = GitHubClient::from_token_file(&server_root, Some(empty_file.path()));
         assert!(matches!(empty_err, Err(GitHubError::Http(_))));
 
-        // Missing token file returns GitHubError::Http.
+        // missing token file returns GitHubError::Http
         let missing_path = empty_file.path().with_file_name("nonexistent-token-file");
         let missing_err = GitHubClient::from_token_file(&server_root, Some(&missing_path));
         assert!(matches!(missing_err, Err(GitHubError::Http(_))));

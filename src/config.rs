@@ -44,7 +44,7 @@ pub enum ConfigError {
     #[error("poll_interval_secs must be greater than 0")]
     InvalidPollInterval,
     #[error(
-        "missing Discord webhook URL: set --discord-webhook-url, NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL, or discord_webhook_url in config TOML (or the *_file variants)"
+        "missing discord webhook URL: set --discord-webhook-url, NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL, or discord_webhook_url in config TOML (or the *_file variants)"
     )]
     MissingDiscordWebhook,
     #[error("invalid integer in environment variable {name}='{value}'")]
@@ -629,7 +629,7 @@ impl AppConfig {
             SecretSource::File(path) => {
                 let raw = fs::read_to_string(path).map_err(|err| {
                     anyhow::anyhow!(
-                        "failed to read Discord webhook URL file '{}': {err}",
+                        "failed to read discord webhook URL file '{}': {err}",
                         path.display()
                     )
                 })?;
@@ -645,7 +645,7 @@ impl AppConfig {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
                     return Err(crate::github::GitHubError::Http(
-                        "GitHub token must not be empty".to_string(),
+                        "github token must not be empty".to_string(),
                     ));
                 }
                 Ok(Some(trimmed.to_string()))
@@ -653,14 +653,14 @@ impl AppConfig {
             Some(SecretSource::File(path)) => {
                 let raw = fs::read_to_string(path).map_err(|err| {
                     crate::github::GitHubError::Http(format!(
-                        "failed to read GitHub token file '{}': {err}",
+                        "failed to read github token file '{}': {err}",
                         path.display()
                     ))
                 })?;
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
                     return Err(crate::github::GitHubError::Http(format!(
-                        "GitHub token file '{}' is empty",
+                        "github token file '{}' is empty",
                         path.display()
                     )));
                 }
@@ -786,7 +786,7 @@ impl AppConfig {
             .unwrap_or_else(|| DEFAULT_REPO.to_string());
         let default_repo = validate_repo_slug(&raw_default_repo)?;
 
-        // Global event filter: CLI > env > TOML > default_all.
+        // global event filter: CLI > env > TOML > default_all
         let has_cli_events = cli.events.is_some();
         let raw_events = cli
             .events
@@ -807,14 +807,14 @@ impl AppConfig {
             .or(file_cfg.notify_on_add)
             .unwrap_or(true);
 
-        // Check if `[repos.<default_repo>]` also exists in file_cfg.
+        // check if `[repos.<default_repo>]` also exists in file_cfg
         let file_default_repo_entry = file_cfg
             .repos
             .iter()
             .find(|(k, _)| k.trim().eq_ignore_ascii_case(&default_repo))
             .map(|(_, v)| v);
 
-        // Branches for default_repo: CLI (`--no-branches` or `--branches`) > env (`NIXPKGS_NOTIFIER_BRANCHES`, allowing empty "" to clear) > TOML `branches` > `[repos.<default_repo>].branches` > repo-aware built-in default.
+        // branches for default_repo: CLI (`--no-branches` or `--branches`) > env (`NIXPKGS_NOTIFIER_BRANCHES`, allowing empty "" to clear) > TOML `branches` > `[repos.<default_repo>].branches` > repo-aware built-in default
         let env_branches_raw = env_fn("NIXPKGS_NOTIFIER_BRANCHES");
         let resolved_default_branches = if cli.no_branches {
             Vec::new()
@@ -910,7 +910,7 @@ impl AppConfig {
             );
         }
 
-        // Watch seed items: combine TOML watch + env watch + CLI watch (deduplicated in order).
+        // watch seed items: combine TOML watch + env watch + CLI watch (deduplicated in order)
         let mut watch = Vec::new();
         if let Some(file_watch) = file_cfg.watch {
             for item in file_watch {
@@ -1183,7 +1183,7 @@ mod tests {
         assert!(cfg.notify_on_add);
         assert!(cfg.to_public_config().notify_on_add);
 
-        // Unconfigured external repository defaults to branches = [] and global events.
+        // unconfigured external repository defaults to branches = [] and global events
         let ext = cfg.rule_for_repo("tokio-rs/axum");
         assert!(ext.branches.is_empty());
         assert!(ext.should_notify(&Milestone::PrMerged));
@@ -1227,7 +1227,7 @@ events = ["pr_merged", "pr_branch"]
 
         // CLI beat env and TOML:
         assert_eq!(cfg.default_repo, "org/three");
-        // Env beat TOML:
+        // env beat TOML:
         assert_eq!(cfg.poll_interval_secs, 120);
         // TOML beat built-in default:
         assert_eq!(cfg.listen, "127.0.0.1:9001");
@@ -1245,7 +1245,7 @@ events = ["pr_merged", "pr_branch"]
         assert!(cfg.default_rule.should_notify(&Milestone::PrClosed));
         assert_eq!(cfg.watch, vec!["10", "20"]);
 
-        // Per-repo override:
+        // per-repo override:
         let hm = cfg.rule_for_repo("Nix-Community/Home-Manager");
         assert_eq!(hm.repo, "nix-community/home-manager");
         assert_eq!(hm.branches, vec!["release-25.05"]);
@@ -1362,7 +1362,7 @@ discord_webhook_url = "https://discord.com/api/webhooks/2/home"
         )
         .unwrap();
 
-        // Absolute XDG_CONFIG_HOME takes priority over HOME/.config.
+        // absolute XDG_CONFIG_HOME takes priority over HOME/.config
         let xdg_str = xdg_dir.path().to_str().unwrap().to_string();
         let home_str = home_dir.path().to_str().unwrap().to_string();
         let mut env_map = HashMap::new();
@@ -1383,7 +1383,7 @@ discord_webhook_url = "https://discord.com/api/webhooks/2/home"
             resolve_client_api_url_with_env(None, None, |k| env_map.get(k).cloned()).unwrap();
         assert_eq!(client_url, "http://bastion:8787");
 
-        // Relative XDG_CONFIG_HOME is ignored per XDG Base Directory Specification, falling back to HOME/.config.
+        // relative XDG_CONFIG_HOME is ignored per XDG base directory specification, falling back to HOME/.config
         let mut rel_env = HashMap::new();
         rel_env.insert("XDG_CONFIG_HOME", "relative/config".to_string());
         rel_env.insert("HOME", home_str);
@@ -1400,7 +1400,7 @@ discord_webhook_url = "https://discord.com/api/webhooks/2/home"
         let mut env_map = HashMap::new();
         env_map.insert("XDG_CONFIG_HOME", empty_xdg_str);
 
-        // Missing implicit XDG file falls back cleanly to built-in defaults.
+        // missing implicit XDG file falls back cleanly to built-in defaults
         let url = resolve_client_api_url_with_env(None, None, |k| env_map.get(k).cloned()).unwrap();
         assert_eq!(url, DEFAULT_API_URL);
 
@@ -1414,7 +1414,7 @@ discord_webhook_url = "https://discord.com/api/webhooks/2/home"
         .unwrap();
         assert_eq!(cfg.default_repo, "NixOS/nixpkgs");
 
-        // Explicit missing --config still fails fast.
+        // explicit missing --config still fails fast
         let missing_explicit = empty_xdg.path().join("does-not-exist.toml");
         assert!(matches!(
             resolve_client_api_url_with_env(None, Some(&missing_explicit), |k| {
@@ -1423,7 +1423,7 @@ discord_webhook_url = "https://discord.com/api/webhooks/2/home"
             Err(ConfigError::ReadFile { .. })
         ));
 
-        // Existing XDG config with invalid TOML fails fast instead of being silently ignored.
+        // existing XDG config with invalid TOML fails fast instead of being silently ignored
         let bad_cfg_dir = empty_xdg.path().join("nixpkgs-notifier");
         fs::create_dir_all(&bad_cfg_dir).unwrap();
         fs::write(bad_cfg_dir.join("config.toml"), "listen = [broken").unwrap();
@@ -1432,7 +1432,7 @@ discord_webhook_url = "https://discord.com/api/webhooks/2/home"
             Err(ConfigError::ParseToml { .. })
         ));
 
-        // Explicit --config overrides the XDG file.
+        // explicit --config overrides the XDG file
         let explicit_toml = NamedTempFile::new().unwrap();
         fs::write(explicit_toml.path(), "api_url = \"http://override:9999\"\n").unwrap();
         let overridden = resolve_client_api_url_with_env(None, Some(explicit_toml.path()), |k| {
@@ -1452,7 +1452,7 @@ discord_webhook_url = "https://discord.com/api/webhooks/2/home"
         fs::write(&env_key_file, "key-from-env-file\n").unwrap();
         fs::write(&cli_key_file, "  key-from-cli-file\t\n").unwrap();
 
-        // 1. No API key configured -> auth_required is false.
+        // 1. no API key configured -> auth_required is false
         let open_cfg = AppConfig::resolve_with_env(
             CliServeOverrides {
                 discord_webhook_url: Some("https://discord.com/api/webhooks/1/abc".to_string()),
@@ -1465,7 +1465,7 @@ discord_webhook_url = "https://discord.com/api/webhooks/2/home"
         assert_eq!(open_cfg.load_api_key().unwrap(), None);
         assert!(!open_cfg.to_public_config().auth_required);
 
-        // 2. Inline TOML api_key -> redacted in FileConfig, AppConfig, and ClientConnectionConfig Debug.
+        // 2. inline TOML api_key -> redacted in FileConfig, AppConfig, and ClientConnectionConfig Debug
         let inline_toml = dir.path().join("inline.toml");
         fs::write(
             &inline_toml,
@@ -1510,7 +1510,7 @@ api_key = "  top-secret-inline-key  "
         assert!(client_debug.contains("<redacted>"));
         assert!(!client_debug.contains("top-secret-inline-key"));
 
-        // 3. TOML api_key_file -> env NIXPKGS_NOTIFIER_API_KEY / _FILE -> CLI --api-key / --api-key-file.
+        // 3. TOML api_key_file -> env NIXPKGS_NOTIFIER_API_KEY / _FILE -> CLI --api-key / --api-key-file
         let file_toml = dir.path().join("file.toml");
         fs::write(
             &file_toml,
@@ -1565,7 +1565,7 @@ api_key = "  top-secret-inline-key  "
             Some("key-from-env-file")
         );
 
-        // CLI --api-key-file overrides env and TOML.
+        // CLI --api-key-file overrides env and TOML
         let from_cli_file = AppConfig::resolve_with_env(
             CliServeOverrides {
                 config_file: Some(file_toml.clone()),
@@ -1580,7 +1580,7 @@ api_key = "  top-secret-inline-key  "
             Some("key-from-cli-file")
         );
 
-        // CLI --api-key overrides unreadable TOML api_key_file without touching the TOML key file.
+        // CLI --api-key overrides unreadable TOML api_key_file without touching the TOML key file
         let unreadable_ref_toml = dir.path().join("unreadable-ref.toml");
         fs::write(
             &unreadable_ref_toml,
@@ -1606,7 +1606,7 @@ api_key = "  top-secret-inline-key  "
     fn rejects_conflicting_empty_and_unreadable_api_key_configs() {
         let dir = TempDir::new().unwrap();
 
-        // 1. Conflicting api_key and api_key_file in the same TOML file.
+        // 1. conflicting api_key and api_key_file in the same TOML file
         let conflicting_toml = dir.path().join("conflict.toml");
         fs::write(
             &conflicting_toml,
@@ -1632,7 +1632,7 @@ api_key_file = "/tmp/file-secret"
             })
         ));
 
-        // 2. Conflicting NIXPKGS_NOTIFIER_API_KEY and NIXPKGS_NOTIFIER_API_KEY_FILE in env.
+        // 2. conflicting NIXPKGS_NOTIFIER_API_KEY and NIXPKGS_NOTIFIER_API_KEY_FILE in env
         let mut bad_env = HashMap::new();
         bad_env.insert("NIXPKGS_NOTIFIER_API_KEY", "inline".to_string());
         bad_env.insert("NIXPKGS_NOTIFIER_API_KEY_FILE", "/tmp/file".to_string());
@@ -1650,7 +1650,7 @@ api_key_file = "/tmp/file-secret"
             })
         ));
 
-        // 3. Conflicting --api-key and --api-key-file in CLI layer.
+        // 3. conflicting --api-key and --api-key-file in CLI layer
         assert!(matches!(
             resolve_client_connection_with_env(
                 None,
@@ -1665,7 +1665,7 @@ api_key_file = "/tmp/file-secret"
             })
         ));
 
-        // 4. Empty or whitespace-only inline key.
+        // 4. empty or whitespace-only inline key
         assert!(matches!(
             resolve_client_connection_with_env(None, Some("   ".to_string()), None, None, |_| None),
             Err(ConfigError::EmptyApiKey)
@@ -1678,7 +1678,7 @@ api_key_file = "/tmp/file-secret"
             Err(ConfigError::EmptyApiKey)
         ));
 
-        // 5. Empty or whitespace-only key file.
+        // 5. empty or whitespace-only key file
         let empty_key_file = dir.path().join("empty.key");
         fs::write(&empty_key_file, "  \n\t  ").unwrap();
         manual_cfg.api_key = Some(SecretSource::File(empty_key_file.clone()));
@@ -1691,7 +1691,7 @@ api_key_file = "/tmp/file-secret"
             Err(ConfigError::EmptyApiKeyFile { .. })
         ));
 
-        // 6. Unreadable / missing key file.
+        // 6. unreadable / missing key file
         let missing_key_file = dir.path().join("missing.key");
         manual_cfg.api_key = Some(SecretSource::File(missing_key_file.clone()));
         assert!(matches!(
@@ -1723,7 +1723,7 @@ api_key_file = "/tmp/file-secret"
         )
         .unwrap();
 
-        // 1. With no XDG/HOME env (e.g. systemd service), falls back to system_config_path.
+        // 1. with no XDG/HOME env (e.g. systemd service), falls back to system_config_path
         let sys_app =
             AppConfig::resolve_with_paths(CliServeOverrides::default(), Some(&etc_cfg), |_| None)
                 .unwrap();
@@ -1740,7 +1740,7 @@ api_key_file = "/tmp/file-secret"
         assert_eq!(sys_client.api_url, "https://system.example.com");
         assert_eq!(sys_client.api_key.as_deref(), Some("system-api-key"));
 
-        // 2. When XDG_CONFIG_HOME exists, XDG config overrides system_config_path.
+        // 2. when XDG_CONFIG_HOME exists, XDG config overrides system_config_path
         let xdg_dir = TempDir::new().unwrap();
         let xdg_pkg_dir = xdg_dir.path().join("nixpkgs-notifier");
         fs::create_dir_all(&xdg_pkg_dir).unwrap();
@@ -1778,7 +1778,7 @@ default_repo = "org/xdg-repo"
         assert_eq!(xdg_client.api_url, "https://xdg.example.com");
         assert_eq!(xdg_client.api_key.as_deref(), Some("xdg-api-key"));
 
-        // 3. When neither XDG nor system_config_path exists, falls back cleanly to built-in defaults.
+        // 3. when neither XDG nor system_config_path exists, falls back cleanly to built-in defaults
         let missing_etc = dir.path().join("nonexistent-etc.toml");
         let default_client = resolve_client_connection_with_paths(
             None,
@@ -1805,7 +1805,7 @@ notify_on_add = false
         )
         .unwrap();
 
-        // TOML `notify_on_add = false` overrides default `true`.
+        // TOML `notify_on_add = false` overrides default `true`
         let from_toml = AppConfig::resolve_with_env(
             CliServeOverrides {
                 config_file: Some(toml_false.path().to_path_buf()),
@@ -1817,7 +1817,7 @@ notify_on_add = false
         assert!(!from_toml.notify_on_add);
         assert!(!from_toml.to_public_config().notify_on_add);
 
-        // Env `NIXPKGS_NOTIFIER_NOTIFY_ON_ADD` overrides TOML.
+        // env `NIXPKGS_NOTIFIER_NOTIFY_ON_ADD` overrides TOML
         for (raw, expected) in [
             ("true", true),
             ("1", true),
@@ -1839,7 +1839,7 @@ notify_on_add = false
             assert_eq!(from_env.notify_on_add, expected, "raw env={raw}");
         }
 
-        // CLI overrides env and TOML.
+        // CLI overrides env and TOML
         let from_cli_false = AppConfig::resolve_with_env(
             CliServeOverrides {
                 config_file: Some(toml_false.path().to_path_buf()),
@@ -1862,7 +1862,7 @@ notify_on_add = false
         .unwrap();
         assert!(from_cli_true.notify_on_add);
 
-        // Invalid boolean env fails fast.
+        // invalid boolean env fails fast
         let err = AppConfig::resolve_with_env(
             CliServeOverrides {
                 discord_webhook_url: Some("https://discord.com/api/webhooks/1/abc".to_string()),

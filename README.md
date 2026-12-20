@@ -70,7 +70,7 @@ permanent HTTP `4xx` webhook errors stay in the outbox with the error message an
 
 ```bash
 nix build
-# Or build with Cargo (requires pkg-config and sqlite):
+# or build with cargo (requires pkg-config and sqlite)
 cargo build --release
 ```
 
@@ -170,7 +170,7 @@ the `watch` list merges entries from the TOML file, `NIXPKGS_NOTIFIER_WATCH`, an
 when `--config` and `NIXPKGS_NOTIFIER_CONFIG` are unset, the binary checks `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml` (`~/.config/nixpkgs-notifier/config.toml`) and then `/etc/nixpkgs-notifier/config.toml`. the parser rejects unknown keys in both top-level settings and `[repos."owner/repo"]` tables.
 
 ```toml
-# Optional client URL override for CLI commands sharing this file
+# optional client URL override for CLI commands sharing this file
 api_url = "http://127.0.0.1:8787"
 api_key_file = "/run/secrets/nixpkgs-notifier-api-key"
 listen = "127.0.0.1:8787"
@@ -189,7 +189,7 @@ watch = [
   "nix-community/home-manager#5432",
   "https://github.com/NixOS/nixpkgs/pull/351236",
 ]
-# Per-repository rules
+# per-repository rules
 [repos."nix-community/home-manager"]
 branches = ["release-25.05"]
 base_branches = ["master"]
@@ -249,15 +249,15 @@ the daemon embeds all frontend assets in the binary and serves the dashboard at 
 
 dashboard capabilities:
 
-- header displays the active `default_repo`, a repository and branch rule summary chip, daemon health, an `API Key` button when auth is active, and a `Poll Now` button
-- read-only browsing loads without an API key prompt, while `Watch`, `Remove`, and `Poll Now` prompt lazily when the server requires a key and store it in browser `localStorage`
+- header displays the active `default_repo`, a repository and branch rule summary chip, daemon health, an `API key` button when auth is active, and a `poll now` button
+- read-only browsing loads without an API key prompt, while `watch`, `remove`, and `poll now` prompt lazily when the server requires a key and store it in browser `localStorage`
 - watch form registers pull requests or issues using bare numbers, `#number`, `owner/repo#number`, or github URLs
-- status tabs filter watched items by `Active`, `Completed`, or `All` with live counts and arrow-key navigation
+- status tabs filter watched items by `active`, `completed`, or `all` with live counts and arrow-key navigation
 - instant search filters items by repository, item number, title, base branch, merge commit SHA, or target branch
 
-- item cards show the repository badge, github link, state, base branch, merge commit SHA, milestone pipeline, and `Remove` button
+- item cards show the repository badge, github link, state, base branch, merge commit SHA, milestone pipeline, and `remove` button
 - pull request cards for `NixOS/nixpkgs` also link to the `nixpk.gs` pull request tracker
-- milestone event log displays the latest 50 transitions with delivery badges (`Delivered`, `Pending`, `Baseline`, `Muted`) and error details
+- milestone event log displays the latest 50 transitions with delivery badges (`delivered`, `pending`, `baseline`, `muted`) and error details
 - background sync refreshes dashboard data every 15 seconds while the browser tab stays visible
 
 ## HTTP API
@@ -280,15 +280,15 @@ the daemon serves a JSON API under `/api/v1` on the same listener as the web das
 ### API examples
 
 ```bash
-# Check daemon health and public repository rules
+# check daemon health and public repository rules
 curl -s http://127.0.0.1:8787/api/v1/health
 curl -s http://127.0.0.1:8787/api/v1/config
-# Watch a pull request and list active items in NixOS/nixpkgs
+# watch a pull request and list active items in NixOS/nixpkgs
 curl -s -X POST http://127.0.0.1:8787/api/v1/items \
   -H 'Content-Type: application/json' \
   -d '{"input": "351234"}'
 curl -s 'http://127.0.0.1:8787/api/v1/items?status=active&repo=NixOS/nixpkgs'
-# Trigger a manual poll, inspect recent events, and remove an item
+# trigger a manual poll, inspect recent events, and remove an item
 curl -s -X POST http://127.0.0.1:8787/api/v1/poll
 curl -s 'http://127.0.0.1:8787/api/v1/events?limit=20'
 curl -i -X DELETE http://127.0.0.1:8787/api/v1/items/nix-community/home-manager/5432
@@ -413,7 +413,7 @@ the image runs `nixpkgs-notifier serve` with working directory `/data`, volume `
 run the container with a persistent `/data` volume and environment variables or a mounted `NIXPKGS_NOTIFIER_CONFIG` file:
 
 ```bash
-# Run with environment variables and a persistent data volume
+# run with environment variables and a persistent data volume
 docker run -d \
   --name nixpkgs-notifier \
   -p 127.0.0.1:8787:8787 \
@@ -421,7 +421,7 @@ docker run -d \
   -e NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/ID/TOKEN" \
   -e NIXPKGS_NOTIFIER_GITHUB_TOKEN="ghp_example" \
   nixpkgs-notifier:latest
-# Run CLI client commands against the container
+# run CLI client commands against the container
 docker exec nixpkgs-notifier nixpkgs-notifier add 351234
 docker exec nixpkgs-notifier nixpkgs-notifier list
 ```

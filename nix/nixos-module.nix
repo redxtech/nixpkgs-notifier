@@ -56,7 +56,7 @@ in
       type = lib.types.bool;
       default = false;
       example = true;
-      description = "Open the TCP port from `listenAddress` in the firewall when the daemon is enabled.";
+      description = "open the TCP port from `listenAddress` in the firewall when the daemon is enabled.";
     };
   };
 
@@ -94,7 +94,7 @@ in
       ];
 
       systemd.services.nixpkgs-notifier = {
-        description = "Nixpkgs pull request and issue milestone notifier";
+        description = "nixpkgs pull request and issue milestone notifier";
         after = [ "network-online.target" ];
         wants = [ "network-online.target" ];
         wantedBy = [ "multi-user.target" ];

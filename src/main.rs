@@ -26,7 +26,7 @@ const GITHUB_API_BASE_ENV: &str = "NIXPKGS_NOTIFIER_GITHUB_API_BASE";
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Err(err) = run(cli).await {
-        eprintln!("Error: {err:#}");
+        eprintln!("error: {err:#}");
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
@@ -134,7 +134,7 @@ async fn prepare_daemon(
 
     let db = Database::open(&app_config.db_path).with_context(|| {
         format!(
-            "failed to open SQLite database at '{}'",
+            "failed to open sqlite database at '{}'",
             app_config.db_path.display()
         )
     })?;
@@ -142,9 +142,9 @@ async fn prepare_daemon(
     let github_api_root = resolve_github_api_root()?;
     let github_token = app_config
         .load_github_token()
-        .context("failed to load GitHub token")?;
+        .context("failed to load github token")?;
     let github_client = GitHubClient::new(github_api_root, github_token)
-        .context("failed to initialize GitHub client")?;
+        .context("failed to initialize github client")?;
 
     let webhook_url = app_config.load_discord_webhook_url()?;
     let discord_notifier = DiscordWebhookNotifier::new(webhook_url)?;
@@ -254,8 +254,8 @@ impl ShutdownSignals {
             tokio::select! {
                 res = tokio::signal::ctrl_c() => {
                     match res {
-                        Ok(()) => tracing::info!("received SIGINT (Ctrl-C), initiating graceful shutdown"),
-                        Err(err) => tracing::warn!(error = %err, "failed listening for Ctrl-C signal; initiating shutdown"),
+                        Ok(()) => tracing::info!("received SIGINT (ctrl-c), initiating graceful shutdown"),
+                        Err(err) => tracing::warn!(error = %err, "failed listening for ctrl-c signal; initiating shutdown"),
                     }
                 }
                 _ = self.sigterm.recv() => {
@@ -267,10 +267,10 @@ impl ShutdownSignals {
         {
             let _ = &mut self;
             match tokio::signal::ctrl_c().await {
-                Ok(()) => tracing::info!("received Ctrl-C, initiating graceful shutdown"),
+                Ok(()) => tracing::info!("received ctrl-c, initiating graceful shutdown"),
                 Err(err) => tracing::warn!(
                     error = %err,
-                    "failed listening for Ctrl-C signal; initiating shutdown"
+                    "failed listening for ctrl-c signal; initiating shutdown"
                 ),
             }
         }
@@ -431,7 +431,7 @@ events = ["pr_merged"]
             vec!["release-25.05"]
         );
 
-        // Verify `run(Cli { api_url: None, config: Some(...), ... })` resolves the daemon URL from TOML `listen`.
+        // verify `run(Cli { api_url: None, config: Some(...), ... })` resolves the daemon URL from TOML `listen`
         let client_toml = dir.path().join("client.toml");
         std::fs::write(&client_toml, format!("listen = \"{addr}\"\n")).unwrap();
 

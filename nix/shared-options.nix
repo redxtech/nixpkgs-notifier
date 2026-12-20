@@ -22,14 +22,14 @@ let
         type = lib.types.nullOr (lib.types.listOf lib.types.str);
         default = null;
         example = [ "release-25.05" ];
-        description = "Downstream branches to track after pull requests merge in this repository.";
+        description = "downstream branches to track after pull requests merge in this repository.";
       };
 
       baseBranches = lib.mkOption {
         type = lib.types.nullOr (lib.types.listOf lib.types.str);
         default = null;
         example = [ "master" ];
-        description = "Target base branches that trigger downstream branch tracking in this repository.";
+        description = "target base branches that trigger downstream branch tracking in this repository.";
       };
 
       events = lib.mkOption {
@@ -40,8 +40,8 @@ let
           "pr_branch"
         ];
         description = ''
-          Milestone event tokens that trigger notifications for this repository.
-          When `null`, this repository inherits top-level `events`.
+          milestone event tokens that trigger notifications for this repository.
+          when `null`, this repository inherits top-level `events`.
         '';
       };
     };
@@ -121,7 +121,7 @@ in
       type = lib.types.bool;
       default = false;
       example = true;
-      description = "Enable the background `nixpkgs-notifier` polling daemon.";
+      description = "enable the background `nixpkgs-notifier` polling daemon.";
     };
 
     installCli = lib.mkOption {
@@ -129,8 +129,8 @@ in
       default = true;
       example = false;
       description = ''
-        Install the `nixpkgs-notifier` CLI package into the system or user environment.
-        When `true`, this option also writes configured client endpoint and API key settings.
+        install the `nixpkgs-notifier` CLI package into the system or user environment.
+        when `true`, this option also writes configured client endpoint and API key settings.
       '';
     };
 
@@ -138,7 +138,7 @@ in
       type = lib.types.package;
       default = defaultPackage;
       defaultText = lib.literalExpression "self.packages.\${pkgs.stdenv.hostPlatform.system}.default";
-      description = "The nixpkgs-notifier package to run and install.";
+      description = "the nixpkgs-notifier package to run and install.";
     };
 
     configFile = lib.mkOption {
@@ -146,8 +146,8 @@ in
       default = null;
       example = "/etc/nixpkgs-notifier/config.toml";
       description = ''
-        Optional path to a TOML configuration file for `nixpkgs-notifier serve`.
-        When `null`, the module generates a non-secret TOML file from the module options.
+        optional path to a TOML configuration file for `nixpkgs-notifier serve`.
+        when `null`, the module generates a non-secret TOML file from the module options.
       '';
     };
 
@@ -155,14 +155,14 @@ in
       type = lib.types.str;
       default = "127.0.0.1:8787";
       example = "127.0.0.1:9000";
-      description = "Socket address where the local HTTP API server listens.";
+      description = "socket address where the local HTTP API server listens.";
     };
 
     pollInterval = lib.mkOption {
       type = lib.types.ints.positive;
       default = 300;
       example = 600;
-      description = "Time in seconds between GitHub poll cycles.";
+      description = "time in seconds between github poll cycles.";
     };
 
     discordWebhookUrl = lib.mkOption {
@@ -170,9 +170,9 @@ in
       default = null;
       example = "https://discord.com/api/webhooks/123456/abcdef";
       description = ''
-        Discord webhook URL string.
-        Values set directly in Nix options are stored in /nix/store.
-        Use `discordWebhookUrlFile` if you manage secrets outside /nix/store.
+        discord webhook URL string.
+        values set directly in nix options are stored in /nix/store.
+        use `discordWebhookUrlFile` if you manage secrets outside /nix/store.
       '';
     };
 
@@ -181,8 +181,8 @@ in
       default = null;
       example = "/run/secrets/nixpkgs-notifier-discord-webhook";
       description = ''
-        Optional runtime path to a file that contains the Discord webhook URL.
-        Do not use a path inside /nix/store.
+        optional runtime path to a file that contains the discord webhook URL.
+        do not use a path inside /nix/store.
       '';
     };
 
@@ -191,9 +191,9 @@ in
       default = null;
       example = "ghp_exampletoken";
       description = ''
-        Optional GitHub personal access token string.
-        Values set directly in Nix options are stored in /nix/store.
-        Use `githubTokenFile` if you manage secrets outside /nix/store.
+        optional github personal access token string.
+        values set directly in nix options are stored in /nix/store.
+        use `githubTokenFile` if you manage secrets outside /nix/store.
       '';
     };
 
@@ -202,9 +202,9 @@ in
       default = null;
       example = "/run/secrets/nixpkgs-notifier-github-token";
       description = ''
-        Optional runtime path to a file that contains a GitHub token.
-        Set a token to raise the GitHub API rate limit from 60 to 5,000 requests per hour.
-        Do not use a path inside /nix/store.
+        optional runtime path to a file that contains a github token.
+        set a token to raise the github API rate limit from 60 to 5,000 requests per hour.
+        do not use a path inside /nix/store.
       '';
     };
 
@@ -212,18 +212,18 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       example = "https://notifier.example.com";
-      description = "Optional base HTTP or HTTPS URL of the `nixpkgs-notifier` daemon for CLI client commands.";
+      description = "optional base HTTP or HTTPS URL of the `nixpkgs-notifier` daemon for CLI client commands.";
     };
 
     apiKey = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = ''
-        Optional Bearer API key string.
-        When `enable` is `true`, the daemon requires this key on write and poll routes.
-        When `installCli` is `true`, CLI client commands send this key.
-        Nix stores inline option strings in `/nix/store`.
-        Use `apiKeyFile` for runtime secrets outside `/nix/store`.
+        optional bearer API key string.
+        when `enable` is `true`, the daemon requires this key on write and poll routes.
+        when `installCli` is `true`, CLI client commands send this key.
+        nix stores inline option strings in `/nix/store`.
+        use `apiKeyFile` for runtime secrets outside `/nix/store`.
       '';
     };
 
@@ -232,10 +232,10 @@ in
       default = null;
       example = "/run/secrets/nixpkgs-notifier-api-key";
       description = ''
-        Optional runtime path to a file that contains the Bearer API key.
-        When `enable` is `true`, the daemon reads this file to protect write and poll routes.
-        When `installCli` is `true`, CLI client commands read this file.
-        Do not use a path inside `/nix/store`.
+        optional runtime path to a file that contains the bearer API key.
+        when `enable` is `true`, the daemon reads this file to protect write and poll routes.
+        when `installCli` is `true`, CLI client commands read this file.
+        do not use a path inside `/nix/store`.
       '';
     };
 
@@ -243,7 +243,7 @@ in
       type = lib.types.str;
       default = "NixOS/nixpkgs";
       example = "nix-community/home-manager";
-      description = "Default GitHub repository in `owner/repo` format for bare item numbers.";
+      description = "default github repository in `owner/repo` format for bare item numbers.";
     };
 
     branches = lib.mkOption {
@@ -254,8 +254,8 @@ in
         "nixos-unstable"
       ];
       description = ''
-        Downstream branches to track after pull requests merge in `defaultRepo`.
-        When `null`, `NixOS/nixpkgs` tracks `nixpkgs-unstable` and `nixos-unstable`, and other repositories track no branches.
+        downstream branches to track after pull requests merge in `defaultRepo`.
+        when `null`, `NixOS/nixpkgs` tracks `nixpkgs-unstable` and `nixos-unstable`, and other repositories track no branches.
       '';
     };
 
@@ -268,8 +268,8 @@ in
         "staging-next"
       ];
       description = ''
-        Target base branches in `defaultRepo` that trigger downstream branch tracking.
-        When `null`, `NixOS/nixpkgs` matches `master`, `staging`, and `staging-next`, and other repositories match `*`.
+        target base branches in `defaultRepo` that trigger downstream branch tracking.
+        when `null`, `NixOS/nixpkgs` matches `master`, `staging`, and `staging-next`, and other repositories match `*`.
       '';
     };
 
@@ -287,8 +287,8 @@ in
         "issue_closed"
       ];
       description = ''
-        Milestone event tokens that trigger Discord webhook notifications.
-        Valid tokens are `pr_merged`, `pr_branch`, `branch:<name>`, `pr_closed`, `issue_closed`, `all`, and `none`.
+        milestone event tokens that trigger discord webhook notifications.
+        valid tokens are `pr_merged`, `pr_branch`, `branch:<name>`, `pr_closed`, `issue_closed`, `all`, and `none`.
       '';
     };
 
@@ -296,7 +296,7 @@ in
       type = lib.types.bool;
       default = true;
       example = false;
-      description = "Send a Discord webhook notification when a new pull request or issue is added to the watch list.";
+      description = "send a discord webhook notification when a new pull request or issue is added to the watch list.";
     };
 
     repos = lib.mkOption {
@@ -312,7 +312,7 @@ in
           ];
         };
       };
-      description = "Per-repository branch and notification rules keyed by `owner/repo` slug.";
+      description = "per-repository branch and notification rules keyed by `owner/repo` slug.";
     };
 
     watch = lib.mkOption {
@@ -325,8 +325,8 @@ in
         "https://github.com/NixOS/nixpkgs/pull/351236"
       ];
       description = ''
-        Pull requests and issues to seed on service startup.
-        Each item can be a positive integer, `#number`, `owner/repo#number`, or a GitHub pull request or issue URL.
+        pull requests and issues to seed on service startup.
+        each item can be a positive integer, `#number`, `owner/repo#number`, or a github pull request or issue URL.
       '';
     };
   };
@@ -352,11 +352,11 @@ in
         || cfg.configFile != null
         || cfg.discordWebhookUrl != null
         || cfg.discordWebhookUrlFile != null;
-      message = "Set services.nixpkgs-notifier.discordWebhookUrl, discordWebhookUrlFile, or configFile when services.nixpkgs-notifier.enable is true.";
+      message = "set services.nixpkgs-notifier.discordWebhookUrl, discordWebhookUrlFile, or configFile when services.nixpkgs-notifier.enable is true.";
     }
     {
       assertion = !(cfg.discordWebhookUrl != null && cfg.discordWebhookUrlFile != null);
-      message = "Set either services.nixpkgs-notifier.discordWebhookUrl or discordWebhookUrlFile, not both.";
+      message = "set either services.nixpkgs-notifier.discordWebhookUrl or discordWebhookUrlFile, not both.";
     }
     {
       assertion = cfg.discordWebhookUrl == null || isNonEmpty cfg.discordWebhookUrl;
@@ -372,7 +372,7 @@ in
     }
     {
       assertion = !(cfg.githubToken != null && cfg.githubTokenFile != null);
-      message = "Set either services.nixpkgs-notifier.githubToken or githubTokenFile, not both.";
+      message = "set either services.nixpkgs-notifier.githubToken or githubTokenFile, not both.";
     }
     {
       assertion = cfg.githubToken == null || isNonEmpty cfg.githubToken;
@@ -388,7 +388,7 @@ in
     }
     {
       assertion = !(cfg.apiKey != null && cfg.apiKeyFile != null);
-      message = "Set either services.nixpkgs-notifier.apiKey or apiKeyFile, not both.";
+      message = "set either services.nixpkgs-notifier.apiKey or apiKeyFile, not both.";
     }
     {
       assertion = cfg.apiKey == null || isNonEmpty cfg.apiKey;

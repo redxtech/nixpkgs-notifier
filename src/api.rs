@@ -799,7 +799,7 @@ mod tests {
         assert_eq!(created.item.kind, ItemKind::Pr);
         assert_eq!(created.item.tracking_status, TrackingStatus::Active);
 
-        // Re-registering via `#number` hits default_repo and returns 200 OK.
+        // re-registering via `#number` hits default_repo and returns 200 OK
         let (status_second, body_second) = send_request(
             &router,
             Method::POST,
@@ -811,7 +811,7 @@ mod tests {
         let existing: WatchedItemSummary = serde_json::from_slice(&body_second).unwrap();
         assert_eq!(existing, created);
 
-        // Registering the same number in a different repo creates a separate item (201 Created).
+        // registering the same number in a different repo creates a separate item (201 created)
         let (status_other_repo, body_other_repo) = send_request(
             &router,
             Method::POST,
@@ -876,7 +876,7 @@ mod tests {
         .await;
         assert_eq!(status_upstream, StatusCode::BAD_GATEWAY);
         let err_upstream: ApiErrorBody = serde_json::from_slice(&body_upstream).unwrap();
-        assert!(err_upstream.error.contains("GitHub upstream error"));
+        assert!(err_upstream.error.contains("github upstream error"));
 
         let (status_internal, body_internal) = send_request(
             &router,
@@ -907,7 +907,7 @@ mod tests {
         ));
         let router = build_router(service.clone());
 
-        // Default status is active across all repositories.
+        // default status is active across all repositories
         let (status_default, body_default) =
             send_request(&router, Method::GET, "/api/v1/items", None).await;
         assert_eq!(status_default, StatusCode::OK);
@@ -915,7 +915,7 @@ mod tests {
         assert_eq!(default_items.len(), 2);
         assert_eq!(service.last_list_repo(), Some(None));
 
-        // Empty repo parameter behaves like omitted repo filter.
+        // empty repo parameter behaves like omitted repo filter
         let (status_empty_repo, body_empty_repo) =
             send_request(&router, Method::GET, "/api/v1/items?repo=", None).await;
         assert_eq!(status_empty_repo, StatusCode::OK);
@@ -924,7 +924,7 @@ mod tests {
         assert_eq!(empty_repo_items.len(), 2);
         assert_eq!(service.last_list_repo(), Some(None));
 
-        // Filter by explicit repo.
+        // filter by explicit repo
         let (status_hm, body_hm) = send_request(
             &router,
             Method::GET,
@@ -942,7 +942,7 @@ mod tests {
             Some(Some("nix-community/home-manager".to_string()))
         );
 
-        // Combine status=all and repo=NixOS/nixpkgs.
+        // combine status=all and repo=NixOS/nixpkgs
         let (status_nx, body_nx) = send_request(
             &router,
             Method::GET,
@@ -954,7 +954,7 @@ mod tests {
         let nx_items: Vec<WatchedItemSummary> = serde_json::from_slice(&body_nx).unwrap();
         assert_eq!(nx_items.len(), 2);
 
-        // Completed filter.
+        // completed filter
         let (status_completed, body_completed) =
             send_request(&router, Method::GET, "/api/v1/items?status=completed", None).await;
         assert_eq!(status_completed, StatusCode::OK);
@@ -963,14 +963,14 @@ mod tests {
         assert_eq!(completed_items.len(), 1);
         assert_eq!(completed_items[0].item.number, 351235);
 
-        // Invalid status filter returns HTTP 400 JSON error.
+        // invalid status filter returns HTTP 400 JSON error
         let (status_bad, body_bad) =
             send_request(&router, Method::GET, "/api/v1/items?status=archived", None).await;
         assert_eq!(status_bad, StatusCode::BAD_REQUEST);
         let err_bad: ApiErrorBody = serde_json::from_slice(&body_bad).unwrap();
         assert!(err_bad.error.contains("archived"));
 
-        // Invalid repo slug returns HTTP 400 JSON error.
+        // invalid repo slug returns HTTP 400 JSON error
         let (status_bad_repo, body_bad_repo) =
             send_request(&router, Method::GET, "/api/v1/items?repo=not-a-slug", None).await;
         assert_eq!(status_bad_repo, StatusCode::BAD_REQUEST);
@@ -996,7 +996,7 @@ mod tests {
         ));
         let router = build_router(service);
 
-        // Bare number route deletes ONLY the default_repo item.
+        // bare number route deletes only the default_repo item
         let (status_del, body_del) =
             send_request(&router, Method::DELETE, "/api/v1/items/351234", None).await;
         assert_eq!(status_del, StatusCode::NO_CONTENT);
@@ -1008,7 +1008,7 @@ mod tests {
         let err_missing: ApiErrorBody = serde_json::from_slice(&body_missing).unwrap();
         assert_eq!(err_missing.error, "item #351234 is not watched");
 
-        // Explicit owner/repo/number deletes the item in nix-community/home-manager.
+        // explicit owner/repo/number deletes the item in nix-community/home-manager
         let (status_del_hm, body_del_hm) = send_request(
             &router,
             Method::DELETE,
@@ -1096,7 +1096,7 @@ mod tests {
         assert_eq!(list_20[0].milestone, Milestone::branch("nixos-unstable"));
         assert_eq!(service.last_events_limit(), Some(20));
 
-        // Default limit is 50.
+        // default limit is 50
         let (status_def, body_def) =
             send_request(&router, Method::GET, "/api/v1/events", None).await;
         assert_eq!(status_def, StatusCode::OK);
@@ -1104,7 +1104,7 @@ mod tests {
         assert_eq!(list_def.len(), 30);
         assert_eq!(service.last_events_limit(), Some(50));
 
-        // Clamp lower bound 0 -> 1.
+        // clamp lower bound 0 -> 1
         let (status_min, body_min) =
             send_request(&router, Method::GET, "/api/v1/events?limit=0", None).await;
         assert_eq!(status_min, StatusCode::OK);
@@ -1112,13 +1112,13 @@ mod tests {
         assert_eq!(list_min.len(), 1);
         assert_eq!(service.last_events_limit(), Some(1));
 
-        // Clamp upper bound 9999 -> 500.
+        // clamp upper bound 9999 -> 500
         let (status_max, _) =
             send_request(&router, Method::GET, "/api/v1/events?limit=9999", None).await;
         assert_eq!(status_max, StatusCode::OK);
         assert_eq!(service.last_events_limit(), Some(500));
 
-        // Non-numeric limit returns HTTP 400 JSON error.
+        // non-numeric limit returns HTTP 400 JSON error
         let (status_bad, body_bad) =
             send_request(&router, Method::GET, "/api/v1/events?limit=invalid", None).await;
         assert_eq!(status_bad, StatusCode::BAD_REQUEST);
@@ -1188,7 +1188,7 @@ mod tests {
             send_request(&router, Method::POST, "/api/v1/poll", None).await;
         assert_eq!(status_upstream, StatusCode::BAD_GATEWAY);
         let err_upstream: ApiErrorBody = serde_json::from_slice(&body_upstream).unwrap();
-        assert!(err_upstream.error.contains("GitHub upstream error"));
+        assert!(err_upstream.error.contains("github upstream error"));
 
         service.set_simulated_poll_error(Some(SimulatedError::Internal));
         let (status_internal, body_internal) =
@@ -1233,7 +1233,7 @@ mod tests {
         let router =
             build_router_with_api_key(service.clone(), Some("  s3cr3t-api-key \n".to_string()));
 
-        // 1. Read endpoints and embedded web assets remain open without Authorization.
+        // 1. read endpoints and embedded web assets remain open without Authorization
         for open_uri in [
             "/api/v1/health",
             "/api/v1/config",
@@ -1255,8 +1255,8 @@ mod tests {
             }
         }
 
-        // 2. Protected routes reject missing, wrong, non-Bearer, and empty tokens with 401 + WWW-Authenticate: Bearer,
-        //    EVEN BEFORE JSON body or path parameter validation!
+        // 2. protected routes reject missing, wrong, non-Bearer, and empty tokens with 401 + WWW-Authenticate: Bearer,
+        //    even before JSON body or path parameter validation
         let bad_headers: [Option<&str>; 6] = [
             None,
             Some("Bearer wrong-key"),
@@ -1267,7 +1267,7 @@ mod tests {
         ];
 
         for bad_auth in bad_headers {
-            // Malformed JSON on POST /api/v1/items must still get 401 (not 400).
+            // malformed JSON on POST /api/v1/items must still get 401 (not 400)
             let (post_status, post_headers, post_body) = send_request_with_auth(
                 &router,
                 Method::POST,
@@ -1286,7 +1286,7 @@ mod tests {
             let err: ApiErrorBody = serde_json::from_slice(&post_body).unwrap();
             assert_eq!(err.error, "missing or invalid API key");
 
-            // Invalid path param on DELETE /api/v1/items/{number} must also get 401 (not 400).
+            // invalid path param on DELETE /api/v1/items/{number} must also get 401 (not 400)
             let (del_status, del_headers, del_body) = send_request_with_auth(
                 &router,
                 Method::DELETE,
@@ -1337,7 +1337,7 @@ mod tests {
             "unauthorized poll attempts must not invoke ItemService::trigger_poll"
         );
 
-        // 3. Valid Bearer token (including case-insensitive scheme and trimmed token) succeeds.
+        // 3. valid Bearer token (including case-insensitive scheme and trimmed token) succeeds
         let (add_status, _, _) = send_request_with_auth(
             &router,
             Method::POST,
@@ -1348,7 +1348,7 @@ mod tests {
         .await;
         assert_eq!(add_status, StatusCode::CREATED);
 
-        // With valid Bearer token, malformed JSON now reaches payload validation (400 Bad Request).
+        // with valid Bearer token, malformed JSON now reaches payload validation (400 bad request)
         let (malformed_authed, _, _) = send_request_with_auth(
             &router,
             Method::POST,

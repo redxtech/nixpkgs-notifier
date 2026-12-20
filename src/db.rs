@@ -870,7 +870,7 @@ fn sql_to_bool(val: i64, field: &str) -> Result<bool, DbError> {
 
 fn u64_to_sql(val: u64) -> Result<i64, DbError> {
     i64::try_from(val)
-        .map_err(|e| DbError::Parse(format!("u64 {val} exceeds SQLite INTEGER range: {e}")))
+        .map_err(|e| DbError::Parse(format!("u64 {val} exceeds sqlite INTEGER range: {e}")))
 }
 
 fn i64_to_u64(val: i64, field: &str) -> Result<u64, DbError> {
@@ -1153,7 +1153,7 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let t0 = ts("2026-05-01T10:00:00Z");
 
-        // Same item number (#100) across two distinct repositories!
+        // same item number (#100) across two distinct repositories
         let nixpkgs_100 = sample_pr_in("NixOS/nixpkgs", 100, TrackingStatus::Active, t0);
         let hm_100 = sample_pr_in(
             HOME_MANAGER_REPO,
@@ -1165,7 +1165,7 @@ mod tests {
         assert!(db.upsert_item(&nixpkgs_100).unwrap());
         assert!(db.upsert_item(&hm_100).unwrap());
 
-        // Case-insensitive repo lookups via COLLATE NOCASE.
+        // case-insensitive repo lookups via COLLATE NOCASE
         assert_eq!(
             db.get_item("nixos/nixpkgs", 100).unwrap(),
             Some(nixpkgs_100.clone())
@@ -1175,7 +1175,7 @@ mod tests {
             Some(hm_100.clone())
         );
 
-        // Case-variant upsert updates existing row (returns false) and preserves stored repo casing.
+        // case-variant upsert updates existing row (returns false) and preserves stored repo casing
         let mut case_variant_update = nixpkgs_100.clone();
         case_variant_update.repo = "nixos/nixpkgs".to_string();
         case_variant_update.title = "updated via lowercase repo".to_string();
@@ -1186,7 +1186,7 @@ mod tests {
         assert_eq!(fetched_nixpkgs.repo, "NixOS/nixpkgs");
         assert_eq!(fetched_nixpkgs.title, "updated via lowercase repo");
 
-        // Record milestones using mixed-case repo names; joined MilestoneEvent.repo uses stored canonical repo.
+        // record milestones using mixed-case repo names; joined MilestoneEvent.repo uses stored canonical repo
         let ev_nixpkgs = db
             .record_milestone(
                 "nixos/nixpkgs",
@@ -1224,7 +1224,7 @@ mod tests {
             vec![ev_hm.clone()]
         );
 
-        // Removing nixos/nixpkgs#100 cascades ONLY nixpkgs#100 milestones, leaving home-manager#100 intact.
+        // removing nixos/nixpkgs#100 cascades only nixpkgs#100 milestones, leaving home-manager#100 intact
         assert!(db.remove_item("nixos/nixpkgs", 100).unwrap());
         assert!(!db.remove_item("NixOS/nixpkgs", 100).unwrap());
         assert_eq!(db.get_item("NixOS/nixpkgs", 100).unwrap(), None);
@@ -1250,11 +1250,11 @@ mod tests {
         let t2 = ts("2026-05-01T09:00:00Z");
         let t3 = ts("2026-05-01T10:00:00Z");
 
-        // Insert in known id order:
-        // id 1: nixpkgs#50 (Active, t1)
-        // id 2: nixpkgs#100 (Active, t2)
-        // id 3: home-manager#100 (Active, t2) -> shares added_at t2 AND number 100 with id 2, higher id sorts first!
-        // id 4: acme/webapp#7 (Completed, t3)
+        // insert in known id order:
+        // id 1: nixpkgs#50 (active, t1)
+        // id 2: nixpkgs#100 (active, t2)
+        // id 3: home-manager#100 (active, t2) -> shares added_at t2 and number 100 with id 2, higher id sorts first
+        // id 4: acme/webapp#7 (completed, t3)
         let item_1 = sample_issue_in(DEFAULT_REPO, 50, TrackingStatus::Active, t1);
         let item_2 = sample_pr_in(DEFAULT_REPO, 100, TrackingStatus::Active, t2);
         let item_3 = sample_pr_in(HOME_MANAGER_REPO, 100, TrackingStatus::Active, t2);
@@ -1264,7 +1264,7 @@ mod tests {
             assert!(db.upsert_item(item).unwrap());
         }
 
-        // Insert milestones out of chronological order on home-manager#100, plus a timestamp tie to test id ASC.
+        // insert milestones out of chronological order on home-manager#100, plus a timestamp tie to test id ASC
         let m_late = ts("2026-05-02T12:00:00Z");
         let m_early = ts("2026-05-02T10:00:00Z");
 
@@ -1340,7 +1340,7 @@ mod tests {
             active[0]
         );
 
-        // Filter by repo (case-insensitive) + status.
+        // filter by repo (case-insensitive) + status
         let nixpkgs_active = db
             .list_item_records(ItemStatusFilter::Active, Some("nixos/nixpkgs"))
             .unwrap();
@@ -1448,7 +1448,7 @@ mod tests {
         assert_eq!(active_branch.delivery_status, DeliveryStatus::Pending);
         assert_eq!(active_branch.milestone, Milestone::branch("release/2.0"));
 
-        // Duplicate milestone on same item is ignored via INSERT OR IGNORE.
+        // duplicate milestone on same item is ignored via INSERT OR IGNORE
         let dup = db
             .record_milestone(
                 "ACME/WEBAPP",
@@ -1467,7 +1467,7 @@ mod tests {
             vec![baseline_enabled, baseline_disabled, muted, active_branch]
         );
 
-        // Recording a milestone for an unknown (repo, number) returns DbError::Sqlite.
+        // recording a milestone for an unknown (repo, number) returns DbError::Sqlite
         let missing_err = db
             .record_milestone(ACME_REPO, 999_999, &Milestone::IssueClosed, false, true, t0)
             .unwrap_err();
@@ -1481,11 +1481,11 @@ mod tests {
         let item = sample_pr_in(DEFAULT_REPO, 4242, TrackingStatus::Active, t0);
         assert!(db.upsert_item(&item).unwrap());
 
-        // Baseline event -> SkippedBaseline (must not enter pending outbox).
+        // baseline event -> SkippedBaseline (must not enter pending outbox)
         db.record_milestone(DEFAULT_REPO, 4242, &Milestone::PrMerged, true, true, t0)
             .unwrap();
 
-        // Disabled event -> SkippedDisabled (must not enter pending outbox).
+        // disabled event -> SkippedDisabled (must not enter pending outbox)
         db.record_milestone(
             DEFAULT_REPO,
             4242,
@@ -1496,7 +1496,7 @@ mod tests {
         )
         .unwrap();
 
-        // Two enabled non-baseline events -> Pending.
+        // two enabled non-baseline events -> Pending
         let ev1 = db
             .record_milestone(
                 DEFAULT_REPO,
@@ -1618,7 +1618,7 @@ mod tests {
         db.upsert_branch_head(&acme_main).unwrap();
         db.upsert_branch_head(&acme_slash).unwrap();
 
-        // Same branch name "main" across two repos coexists cleanly.
+        // same branch name "main" across two repos coexists cleanly
         assert_eq!(
             db.get_branch_head("nixos/nixpkgs", "main").unwrap(),
             Some(nixpkgs_main.clone())
@@ -1631,10 +1631,10 @@ mod tests {
             db.get_branch_head(ACME_REPO, "release/2.0").unwrap(),
             Some(acme_slash)
         );
-        // Branch names remain case-sensitive even though repo is case-insensitive.
+        // branch names remain case-sensitive even though repo is case-insensitive
         assert_eq!(db.get_branch_head(ACME_REPO, "MAIN").unwrap(), None);
 
-        // Case-variant upsert updates existing (repo, branch) row in place.
+        // case-variant upsert updates existing (repo, branch) row in place
         let acme_main_v2 = BranchHead {
             repo: "ACME/WEBAPP".to_string(),
             branch: "main".to_string(),
@@ -1852,10 +1852,10 @@ mod tests {
             .unwrap();
         }
 
-        // Open with v2 Database: should migrate v1 -> v2 automatically!
+        // open with v2 Database: should migrate v1 -> v2 automatically
         let db = Database::open(&db_path).unwrap();
 
-        // Verify no _v1 tables remain and v2 indexes are attached.
+        // verify no _v1 tables remain and v2 indexes are attached
         {
             let conn = db.lock().unwrap();
             let leftover_v1: i64 = conn
@@ -1883,7 +1883,7 @@ mod tests {
             assert_eq!(v2_index_count, 5);
         }
 
-        // Verify migrated PR and its canonicalized branch:* milestones.
+        // verify migrated PR and its canonicalized branch:* milestones
         let (pr, pr_milestones) = db
             .get_item_records("nixos/nixpkgs", 351234)
             .unwrap()
@@ -1920,12 +1920,12 @@ mod tests {
         assert_eq!(pr_milestones[2].delivery_attempts, 2);
         assert_eq!(pr_milestones[2].last_error.as_deref(), Some("HTTP 502"));
 
-        // Verify migrated issue.
+        // verify migrated issue
         let issue = db.get_item(DEFAULT_REPO, 351235).unwrap().unwrap();
         assert!(!issue.tracks_branches);
         assert_eq!(issue.tracking_status, TrackingStatus::Completed);
 
-        // Verify migrated branch_heads.
+        // verify migrated branch_heads
         let bh = db
             .get_branch_head("nixos/nixpkgs", "nixpkgs-unstable")
             .unwrap()
@@ -1933,7 +1933,7 @@ mod tests {
         assert_eq!(bh.repo, DEFAULT_REPO);
         assert_eq!(bh.head_sha, "aaaa1111");
 
-        // Verify new multi-repo item with colliding number 351234 and skipped_disabled works!
+        // verify new multi-repo item with colliding number 351234 and skipped_disabled works
         let hm_same_num = sample_pr_in(HOME_MANAGER_REPO, 351234, TrackingStatus::Active, t2);
         assert!(db.upsert_item(&hm_same_num).unwrap());
         let hm_muted = db
@@ -1949,7 +1949,7 @@ mod tests {
             .unwrap();
         assert_eq!(hm_muted.delivery_status, DeliveryStatus::SkippedDisabled);
 
-        // Verify foreign-key cascade works on migrated rows.
+        // verify foreign-key cascade works on migrated rows
         assert!(db.remove_item(DEFAULT_REPO, 351235).unwrap());
         assert!(
             db.get_item_milestones(DEFAULT_REPO, 351235)
@@ -1957,7 +1957,7 @@ mod tests {
                 .is_empty()
         );
 
-        // Re-opening migrated database is a clean no-op.
+        // re-opening migrated database is a clean no-op
         drop(db);
         let reopened = Database::open(&db_path).unwrap();
         assert_eq!(

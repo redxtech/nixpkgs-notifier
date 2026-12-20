@@ -90,7 +90,7 @@ impl Poller {
         let mut newly_merged_prs: HashSet<(String, u64)> = HashSet::new();
         let mut milestones_recorded = 0usize;
 
-        // Step A: Poll open issues and unmerged active pull requests.
+        // step a: poll open issues and unmerged active pull requests
         for (item, _) in &active_records {
             let item_key = (item.repo.to_ascii_lowercase(), item.number);
             match item.kind {
@@ -239,7 +239,7 @@ impl Poller {
             }
         }
 
-        // Step B: Check configured downstream branch propagation for active merged pull requests.
+        // step b: check configured downstream branch propagation for active merged pull requests
         let active_after_step_a = self.db.list_active_item_records().map_err(map_db_error)?;
         let mut merged_by_repo: BTreeMap<String, Vec<(WatchedItem, Vec<MilestoneEvent>)>> =
             BTreeMap::new();
@@ -304,7 +304,7 @@ impl Poller {
                     ConditionalResponse::NotModified => {
                         let Some(prev) = prev_head.as_ref() else {
                             return Err(ServiceError::Upstream(format!(
-                                "unexpected HTTP 304 Not Modified without cached head for {repo} branch '{branch}'"
+                                "unexpected HTTP 304 not modified without cached head for {repo} branch '{branch}'"
                             )));
                         };
                         (prev.head_sha.clone(), false)
@@ -402,7 +402,7 @@ impl Poller {
             }
         }
 
-        // Step C: Deliver due pending notifications from the durable SQLite outbox.
+        // step c: deliver due pending notifications from the durable sqlite outbox
         let (notifications_sent, notifications_retried) = self.flush_outbox().await?;
 
         Ok(PollCycleReport {
@@ -616,7 +616,7 @@ impl ItemService for Poller {
             ConditionalResponse::Modified { data, etag } => (data, etag),
             ConditionalResponse::NotModified => {
                 return Err(ServiceError::Upstream(format!(
-                    "unexpected HTTP 304 Not Modified without ETag for {repo}#{}",
+                    "unexpected HTTP 304 not modified without ETag for {repo}#{}",
                     parsed.number
                 )));
             }
@@ -672,7 +672,7 @@ impl ItemService for Poller {
                 ConditionalResponse::Modified { data, etag } => (data, etag),
                 ConditionalResponse::NotModified => {
                     return Err(ServiceError::Upstream(format!(
-                        "unexpected HTTP 304 Not Modified without ETag for pull request {repo}#{}",
+                        "unexpected HTTP 304 not modified without ETag for pull request {repo}#{}",
                         parsed.number
                     )));
                 }
@@ -1341,13 +1341,13 @@ base_branches = ["main"]
         .unwrap();
         let (poller, github, notifier) = setup_poller_with_config(cfg);
 
-        // Verify public_config reflects default_repo and configured repos.
+        // verify public_config reflects default_repo and configured repos
         let pub_cfg = poller.public_config();
         assert_eq!(pub_cfg.default_repo, "NixOS/nixpkgs");
         assert!(pub_cfg.repos.contains_key("acme/webapp"));
 
-        // Register #101 in NixOS/nixpkgs (bare number), #42 in acme/webapp (case-variant shorthand),
-        // and #101 in unconfigured ad-hoc tokio-rs/axum (full URL, colliding number #101!).
+        // register #101 in NixOS/nixpkgs (bare number), #42 in acme/webapp (case-variant shorthand),
+        // and #101 in unconfigured ad-hoc tokio-rs/axum (full URL, colliding number #101)
         github.set_pull(
             "NixOS/nixpkgs",
             101,
@@ -1403,10 +1403,10 @@ base_branches = ["main"]
         assert!(!ax.summary.item.tracks_branches);
         assert!(ax.summary.target_branches.is_empty());
 
-        // Cycle 1: all three PRs merge!
-        // - tokio-rs/axum#101 completes immediately on pr_merged (0 branch queries).
-        // - NixOS/nixpkgs#101 lands in nixpkgs-unstable, awaits nixos-unstable.
-        // - acme/webapp#42 lands in staging, awaits production.
+        // cycle 1: all three PRs merge
+        // - tokio-rs/axum#101 completes immediately on pr_merged (0 branch queries)
+        // - NixOS/nixpkgs#101 lands in nixpkgs-unstable, awaits nixos-unstable
+        // - acme/webapp#42 lands in staging, awaits production
         github.set_pull(
             "NixOS/nixpkgs",
             101,
@@ -1475,7 +1475,7 @@ base_branches = ["main"]
         assert_eq!(cycle1.notifications_sent, 5);
         assert_eq!(github.branch_head_calls("tokio-rs/axum", "main"), 0);
 
-        // Verify per-repo and status filtering via list_items.
+        // verify per-repo and status filtering via list_items
         let active_all = poller
             .list_items(ItemStatusFilter::Active, None)
             .await
@@ -1497,7 +1497,7 @@ base_branches = ["main"]
         assert_eq!(acme_only[0].item.repo, "acme/webapp");
         assert_eq!(acme_only[0].target_branches, vec!["staging", "production"]);
 
-        // Cycle 2: nixos-unstable and production advance with their respective merge commits.
+        // cycle 2: nixos-unstable and production advance with their respective merge commits
         github.set_branch(
             "NixOS/nixpkgs",
             "nixos-unstable",
@@ -1535,7 +1535,7 @@ base_branches = ["main"]
         )));
         assert!(delivered.contains(&("tokio-rs/axum".to_string(), 101, Milestone::PrMerged)));
 
-        // All 3 items are now Completed.
+        // all 3 items are now Completed
         assert!(
             poller
                 .list_items(ItemStatusFilter::Active, None)
@@ -1552,7 +1552,7 @@ base_branches = ["main"]
             3
         );
 
-        // Removing acme/webapp#42 leaves NixOS/nixpkgs#101 and tokio-rs/axum#101 untouched.
+        // removing acme/webapp#42 leaves NixOS/nixpkgs#101 and tokio-rs/axum#101 untouched
         assert!(poller.remove_item(Some("Acme/WebApp"), 42).await.unwrap());
         assert!(!poller.remove_item(Some("acme/webapp"), 42).await.unwrap());
         assert_eq!(
@@ -1579,7 +1579,7 @@ base_branches = ["main"]
 
         let (poller, github, notifier) = setup_poller_with_config(cfg);
 
-        // Register an open PR (#500), an open issue (#501), and an open PR that will close unmerged (#502).
+        // register an open PR (#500), an open issue (#501), and an open PR that will close unmerged (#502)
         github.set_pull(
             DEFAULT_REPO,
             500,
@@ -1611,10 +1611,10 @@ base_branches = ["main"]
         poller.register_item("501").await.unwrap();
         poller.register_item("502").await.unwrap();
 
-        // Cycle 1:
-        // - PR #500 merges and lands in nixpkgs-unstable (both disabled by events = ["branch:nixos-unstable"]).
-        // - Issue #501 closes (issue_closed disabled).
-        // - PR #502 closes unmerged (pr_closed disabled).
+        // cycle 1:
+        // - PR #500 merges and lands in nixpkgs-unstable (both disabled by events = ["branch:nixos-unstable"])
+        // - issue #501 closes (issue_closed disabled)
+        // - PR #502 closes unmerged (pr_closed disabled)
         github.set_pull(
             DEFAULT_REPO,
             500,
@@ -1658,9 +1658,9 @@ base_branches = ["main"]
 
         let cycle1 = poller.poll_cycle().await.unwrap();
         assert_eq!(cycle1.items_checked, 3);
-        // Recorded: pr_merged (#500), branch:nixpkgs-unstable (#500), issue_closed (#501), pr_closed (#502)
+        // recorded: pr_merged (#500), branch:nixpkgs-unstable (#500), issue_closed (#501), pr_closed (#502)
         assert_eq!(cycle1.milestones_recorded, 4);
-        // ZERO webhooks dispatched!
+        // zero webhooks dispatched
         assert_eq!(cycle1.notifications_sent, 0);
         assert_eq!(cycle1.notifications_retried, 0);
         assert_eq!(notifier.total_attempts(), 0);
@@ -1678,7 +1678,7 @@ base_branches = ["main"]
                 .all(|m| !m.is_baseline && m.delivery_status == DeliveryStatus::SkippedDisabled)
         );
 
-        // Cycle 2: nixos-unstable advances to contain sha-500 -> triggers the ONLY webhook!
+        // cycle 2: nixos-unstable advances to contain sha-500 -> triggers the only webhook
         github.set_branch(
             DEFAULT_REPO,
             "nixos-unstable",
@@ -1788,7 +1788,7 @@ base_branches = ["main"]
         poller.register_item("361001").await.unwrap();
         poller.register_item("acme/webapp#10").await.unwrap();
 
-        // Cycle 1: both PRs merge.
+        // cycle 1: both PRs merge
         github.set_pull(
             DEFAULT_REPO,
             361_001,
@@ -1827,7 +1827,7 @@ base_branches = ["main"]
             1
         );
 
-        // Cycles 2 & 3: all branches return 304 NotModified -> 0 additional compare calls!
+        // cycles 2 & 3: all branches return 304 NotModified -> 0 additional compare calls
         poller.poll_cycle().await.unwrap();
         poller.poll_cycle().await.unwrap();
         assert_eq!(
@@ -1839,7 +1839,7 @@ base_branches = ["main"]
             1
         );
 
-        // Register a second already-merged Nixpkgs PR AFTER branch_heads was cached.
+        // register a second already-merged nixpkgs PR after branch_heads was cached
         github.set_pull(
             DEFAULT_REPO,
             361_002,
@@ -1856,7 +1856,7 @@ base_branches = ["main"]
             1
         );
 
-        // Cycle 4 (still at nixos-sha-v1): PR #1 skips, PR #2 checks once and caches head SHA.
+        // cycle 4 (still at nixos-sha-v1): PR #1 skips, PR #2 checks once and caches head SHA
         poller.poll_cycle().await.unwrap();
         assert_eq!(
             github.compare_count(DEFAULT_REPO, "nixos-unstable", nx_sha_1),
@@ -1867,7 +1867,7 @@ base_branches = ["main"]
             2
         );
 
-        // Cycle 5 & HTTP 200 revalidation with identical head_sha: BOTH PRs skip compare calls!
+        // cycle 5 & HTTP 200 revalidation with identical head_sha: both PRs skip compare calls
         github.set_branch(
             DEFAULT_REPO,
             "nixos-unstable",
@@ -1885,7 +1885,7 @@ base_branches = ["main"]
             2
         );
 
-        // Cycle 6: ONLY acme/webapp production advances -> Nixpkgs compare counts stay unchanged!
+        // cycle 6: only acme/webapp production advances -> nixpkgs compare counts stay unchanged
         github.set_branch(
             "acme/webapp",
             "production",
@@ -1908,7 +1908,7 @@ base_branches = ["main"]
             2
         );
 
-        // Cycle 7: Nixpkgs branches advance to include both nx_sha_1 and nx_sha_2 -> all complete!
+        // cycle 7: nixpkgs branches advance to include both nx_sha_1 and nx_sha_2 -> all complete
         github.set_branch(
             DEFAULT_REPO,
             "nixpkgs-unstable",
@@ -1934,7 +1934,7 @@ base_branches = ["main"]
         let (poller, github, notifier) = setup_default_poller();
         let merge_sha = "abc123mergedsha";
 
-        // 1. Already-merged PR in nixpkgs-unstable but NOT nixos-unstable -> Active with baseline events.
+        // 1. already-merged PR in nixpkgs-unstable but not nixos-unstable -> Active with baseline events
         github.set_pull(
             DEFAULT_REPO,
             351_234,
@@ -1990,7 +1990,7 @@ base_branches = ["main"]
         assert_eq!(added_event.delivery_status, DeliveryStatus::Delivered);
         assert_eq!(poller.flush_outbox().await.unwrap(), (0, 0));
 
-        // Re-registering via bare number is idempotent and makes no extra GitHub or webhook calls.
+        // re-registering via bare number is idempotent and makes no extra github or webhook calls
         let calls_before = github.fetch_issue_calls();
         let attempts_before = notifier.total_attempts();
         let dup = poller.register_item("351234").await.unwrap();
@@ -1999,7 +1999,7 @@ base_branches = ["main"]
         assert_eq!(github.fetch_issue_calls(), calls_before);
         assert_eq!(notifier.total_attempts(), attempts_before);
 
-        // Advance nixos-unstable -> delivers only branch:nixos-unstable and completes.
+        // advance nixos-unstable -> delivers only branch:nixos-unstable and completes
         github.set_branch(
             DEFAULT_REPO,
             "nixos-unstable",
@@ -2022,7 +2022,7 @@ base_branches = ["main"]
             ]
         );
 
-        // 2. Open PR targeting release-26.05 -> tracks_branches = false, completes immediately on merge.
+        // 2. open PR targeting release-26.05 -> tracks_branches = false, completes immediately on merge
         let branch_calls_before = github.total_branch_head_calls();
         let compare_calls_before = github.total_compare_calls();
 
@@ -2065,7 +2065,7 @@ base_branches = ["main"]
             TrackingStatus::Completed
         );
 
-        // 3. Open PR targeting staging closes unmerged -> sends PrClosed, clears merge_commit_sha, completes.
+        // 3. open PR targeting staging closes unmerged -> sends PrClosed, clears merge_commit_sha, completes
         github.set_pull(
             DEFAULT_REPO,
             360_200,
@@ -2101,7 +2101,7 @@ base_branches = ["main"]
         assert_eq!(github.total_branch_head_calls(), branch_calls_before);
         assert_eq!(github.total_compare_calls(), compare_calls_before);
 
-        // Subsequent poll cycle skips all completed PRs without fetching pull endpoints.
+        // subsequent poll cycle skips all completed PRs without fetching pull endpoints
         let pull_calls_before = github.fetch_pull_calls();
         let idle_report = poller.poll_cycle().await.unwrap();
         assert_eq!(idle_report.items_checked, 0);
@@ -2127,7 +2127,7 @@ base_branches = ["main"]
         let reg = poller.register_item("401000").await.unwrap();
         assert_eq!(reg.summary.item.tracking_status, TrackingStatus::Active);
 
-        // Re-open Poller on the same DB after user disables branch tracking (`branches = []`).
+        // re-open Poller on the same DB after user disables branch tracking (`branches = []`)
         let mut no_branch_cfg = AppConfig::default_nixpkgs(PathBuf::from("/dev/null"));
         no_branch_cfg.default_rule.branches.clear();
         let reconfigured_poller = Poller::new(
@@ -2206,7 +2206,7 @@ base_branches = ["main"]
                 .contains("429")
         );
 
-        // Immediate flush before Retry-After elapses must not retry early.
+        // immediate flush before Retry-After elapses must not retry early
         assert_eq!(poller.flush_outbox().await.unwrap(), (0, 0));
         assert_eq!(notifier.total_attempts(), 1);
 
@@ -2218,7 +2218,7 @@ base_branches = ["main"]
             vec![(DEFAULT_REPO.to_string(), 370_001, Milestone::IssueClosed)]
         );
 
-        // Permanent 4xx webhook failure schedules 1h backoff without dropping the event.
+        // permanent 4xx webhook failure schedules 1h backoff without dropping the event
         github.set_open_issue(
             DEFAULT_REPO,
             370_002,
@@ -2247,7 +2247,7 @@ base_branches = ["main"]
     async fn error_mapping_baseline_terminals_serialized_trigger_poll_and_shutdown_loop() {
         let (poller, github, notifier) = setup_default_poller();
 
-        // Invalid input -> ServiceError::InvalidInput
+        // invalid input -> ServiceError::InvalidInput
         assert!(matches!(
             poller
                 .register_item("https://gitlab.com/NixOS/nixpkgs/merge_requests/10")
@@ -2255,13 +2255,13 @@ base_branches = ["main"]
             Err(ServiceError::InvalidInput(_))
         ));
 
-        // Missing item -> ServiceError::NotFound
+        // missing item -> ServiceError::NotFound
         assert!(matches!(
             poller.register_item("999999").await,
             Err(ServiceError::NotFound(_))
         ));
 
-        // Upstream rate limit -> ServiceError::Upstream
+        // upstream rate limit -> ServiceError::Upstream
         github.set_issue_error(
             DEFAULT_REPO,
             500_001,
@@ -2272,7 +2272,7 @@ base_branches = ["main"]
             Err(ServiceError::Upstream(_))
         ));
 
-        // Already-closed issue, closed unmerged PR, and fully-propagated PR all register Completed at baseline.
+        // already-closed issue, closed unmerged PR, and fully-propagated PR all register Completed at baseline
         github.set_closed_issue(
             DEFAULT_REPO,
             380_001,
@@ -2340,7 +2340,7 @@ base_branches = ["main"]
         );
         assert_eq!(terminal_pr.summary.milestones.len(), 4);
 
-        // Serialized concurrent trigger_poll via poll_lock + run_until_shutdown background loop.
+        // serialized concurrent trigger_poll via poll_lock + run_until_shutdown background loop
         github.set_open_issue(DEFAULT_REPO, 390_001, "live issue", Some("\"lv-1\""));
         let service: Arc<dyn ItemService> = poller.clone();
         service.register_item("390001").await.unwrap();
@@ -2353,7 +2353,7 @@ base_branches = ["main"]
         assert_eq!(r1.milestones_recorded + r2.milestones_recorded, 1);
         assert_eq!(r1.notifications_sent + r2.notifications_sent, 1);
 
-        // Background run_until_shutdown loop delivers newly closed issue and exits cleanly on shutdown.
+        // background run_until_shutdown loop delivers newly closed issue and exits cleanly on shutdown
         github.set_open_issue(DEFAULT_REPO, 390_002, "loop issue", Some("\"lp-1\""));
         poller.register_item("390002").await.unwrap();
         github.set_closed_issue(DEFAULT_REPO, 390_002, "loop issue", Some("\"lp-2\""));
@@ -2373,19 +2373,19 @@ base_branches = ["main"]
             .expect("poller loop should shut down promptly")
             .expect("poller task should not panic");
 
-        // 5 registered items (item_added) + 2 live issue closures = 7 delivered notifications.
+        // 5 registered items (item_added) + 2 live issue closures = 7 delivered notifications
         assert_eq!(notifier.delivered_milestones().len(), 7);
-        // 5 baseline + 5 item_added + 2 live issue closures = 12 total events.
+        // 5 baseline + 5 item_added + 2 live issue closures = 12 total events
         assert_eq!(poller.list_events(20).await.unwrap().len(), 12);
         assert!(poller.remove_item(None, 390_002).await.unwrap());
-        // Removing 390_002 cascades its item_added and issue_closed rows.
+        // removing 390_002 cascades its item_added and issue_closed rows
         assert_eq!(poller.list_events(20).await.unwrap().len(), 10);
     }
 
     #[tokio::test]
     async fn notify_on_add_sends_by_default_retries_via_outbox_and_can_be_disabled() {
-        // 1. Default enabled (`notify_on_add = true`) sends even when milestone `events = ["none"]`,
-        //    and retries via outbox when Discord rate-limits the initial delivery.
+        // 1. default enabled (`notify_on_add = true`) sends even when milestone `events = ["none"]`,
+        //    and retries via outbox when discord rate-limits the initial delivery
         let mut enabled_cfg = AppConfig::default_nixpkgs(PathBuf::from("/dev/null"));
         enabled_cfg.global_events = EventFilter::parse_tokens(["none"]).unwrap();
         enabled_cfg.default_rule.events = EventFilter::parse_tokens(["none"]).unwrap();
@@ -2421,12 +2421,12 @@ base_branches = ["main"]
             vec![(DEFAULT_REPO.to_string(), 410_001, Milestone::ItemAdded)]
         );
 
-        // Re-registering does not emit another notification.
+        // re-registering does not emit another notification
         let dup = poller.register_item("#410001").await.unwrap();
         assert!(!dup.created);
         assert_eq!(notifier.total_attempts(), 2);
 
-        // 2. Disabled (`notify_on_add = false`) records no item_added event and sends zero webhooks.
+        // 2. disabled (`notify_on_add = false`) records no item_added event and sends zero webhooks
         let mut disabled_cfg = AppConfig::default_nixpkgs(PathBuf::from("/dev/null"));
         disabled_cfg.notify_on_add = false;
         let (quiet_poller, quiet_github, quiet_notifier) = setup_poller_with_config(disabled_cfg);

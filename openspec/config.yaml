@@ -1,8 +1,8 @@
 schema: spec-driven
 
 context: |
-  Target stack: Rust single-binary service (daemon + CLI subcommands + embedded web dashboard) backed by SQLite.
-  Nix flake requirements: provide package, dockerImage (on Linux systems via pkgs.dockerTools.buildLayeredImage), devShell, nixosModules.default, and homeManagerModules.default.
-  Keep shared Nix module options in a single shared Nix file imported by both the NixOS and Home Manager modules.
-  Support configuring the Discord webhook URL and optional GitHub token directly as strings (CLI flags, environment variables, TOML config, and Nix options) as well as optional *File runtime secret paths. Never bake secrets into the shared container image derivation.
-  Embed web dashboard static assets directly into the Rust binary so NixOS, Home Manager, and Docker deployments require no external asset directories.
+  target stack: rust single-binary service (daemon + CLI subcommands + embedded web dashboard) backed by sqlite.
+  nix flake requirements: provide package, dockerImage (on linux systems via pkgs.dockerTools.buildLayeredImage), devShell, nixosModules.default, and homeManagerModules.default.
+  keep shared nix module options in a single shared nix file imported by both the nixos and home manager modules.
+  support configuring the discord webhook URL and optional github token directly as strings (CLI flags, environment variables, TOML config, and nix options) as well as optional *File runtime secret paths. never bake secrets into the shared container image derivation.
+  embed web dashboard static assets directly into the rust binary so nixos, home manager, and docker deployments require no external asset directories.

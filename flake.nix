@@ -1,5 +1,5 @@
 {
-  description = "Self-hosted Nixpkgs PR and issue milestone notifier";
+  description = "self-hosted nixpkgs PR and issue milestone notifier";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
