@@ -21,19 +21,14 @@ const MIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_OUTBOX_TICK_INTERVAL: Duration = Duration::from_secs(15);
 const PERMANENT_ERROR_BACKOFF_SECS: i64 = 3600;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PollCycleReport {
-    pub items_checked: usize,
-    pub milestones_recorded: usize,
-    pub notifications_sent: usize,
-    pub notifications_retried: usize,
-}
+pub use crate::domain::PollCycleReport;
 
 pub struct Poller {
     db: Database,
     github: Arc<dyn GitHubApi>,
     notifier: Arc<dyn Notifier>,
     last_checked: Mutex<HashMap<(u64, UnstableBranch), String>>,
+    poll_lock: tokio::sync::Mutex<()>,
 }
 
 impl fmt::Debug for Poller {
@@ -51,6 +46,7 @@ impl Poller {
             github,
             notifier,
             last_checked: Mutex::new(HashMap::new()),
+            poll_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -59,6 +55,7 @@ impl Poller {
     }
 
     pub async fn poll_cycle(&self) -> Result<PollCycleReport, ServiceError> {
+        let _guard = self.poll_lock.lock().await;
         let active_items = self.db.list_active_items().map_err(map_db_error)?;
         let mut checked_items: HashSet<u64> = HashSet::new();
         let mut newly_merged_prs: HashSet<u64> = HashSet::new();
@@ -713,6 +710,10 @@ impl ItemService for Poller {
 
     async fn list_events(&self, limit: usize) -> Result<Vec<EventLogEntry>, ServiceError> {
         self.db.list_events(limit).map_err(map_db_error)
+    }
+
+    async fn trigger_poll(&self) -> Result<PollCycleReport, ServiceError> {
+        self.poll_cycle().await
     }
 }
 
@@ -1794,5 +1795,54 @@ mod tests {
         assert!(poller.remove_item(380_003).await.unwrap());
         assert!(!poller.remove_item(380_003).await.unwrap());
         assert_eq!(poller.list_events(10).await.unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn item_service_trigger_poll_runs_serialized_cycle_and_returns_report() {
+        let (poller, github, notifier) = setup_poller();
+        github.set_open_issue(390_001, "issue awaiting manual poll", Some("\"mp-1\""));
+        github.set_pull(
+            390_002,
+            "pr awaiting manual poll",
+            ItemState::Open,
+            false,
+            "release-26.05",
+            None,
+            Some("\"mp-pr-1\""),
+        );
+
+        let service: Arc<dyn ItemService> = poller.clone();
+        service.register_item("390001").await.unwrap();
+        service.register_item("390002").await.unwrap();
+
+        // Close the issue and merge the release PR, then trigger two concurrent manual polls
+        // to verify poll_lock serializes cycles cleanly without duplicating milestones or webhooks.
+        github.set_closed_issue(390_001, "issue awaiting manual poll", Some("\"mp-2\""));
+        github.set_pull(
+            390_002,
+            "pr awaiting manual poll",
+            ItemState::Closed,
+            true,
+            "release-26.05",
+            Some("rel-mp-sha"),
+            Some("\"mp-pr-2\""),
+        );
+
+        let (first, second) = tokio::join!(service.trigger_poll(), service.trigger_poll());
+        let first = first.unwrap();
+        let second = second.unwrap();
+
+        assert_eq!(
+            first.items_checked + second.items_checked,
+            2,
+            "first serialized cycle should check both active items and complete them, leaving 0 for the second: first={first:?}, second={second:?}"
+        );
+        assert_eq!(first.milestones_recorded + second.milestones_recorded, 2);
+        assert_eq!(first.notifications_sent + second.notifications_sent, 2);
+        assert_eq!(
+            first.notifications_retried + second.notifications_retried,
+            0
+        );
+        assert_eq!(notifier.delivered_milestones().len(), 2);
     }
 }

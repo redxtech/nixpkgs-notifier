@@ -38,7 +38,11 @@
               || relPath == "src"
               || pkgs.lib.hasPrefix "src/" relPath
               || relPath == "tests"
-              || pkgs.lib.hasPrefix "tests/" relPath;
+              || pkgs.lib.hasPrefix "tests/" relPath
+              || relPath == "web"
+              || pkgs.lib.hasPrefix "web/" relPath
+              || relPath == "assets"
+              || pkgs.lib.hasPrefix "assets/" relPath;
           };
 
           cargoLock.lockFile = ./Cargo.lock;
@@ -58,6 +62,37 @@
           };
         };
 
+      mkDockerImage = pkgs: pkg:
+        pkgs.dockerTools.buildLayeredImage {
+          name = "nixpkgs-notifier";
+          tag = "latest";
+          contents = [
+            pkg
+            pkgs.cacert
+          ];
+          extraCommands = ''
+            mkdir -p data tmp
+            chmod 0777 data
+            chmod 1777 tmp
+          '';
+          config = {
+            Entrypoint = [ "${pkg}/bin/nixpkgs-notifier" ];
+            Cmd = [ "serve" ];
+            WorkingDir = "/data";
+            Env = [
+              "NIXPKGS_NOTIFIER_LISTEN=0.0.0.0:8787"
+              "NIXPKGS_NOTIFIER_DB_PATH=/data/state.db"
+              "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+            ];
+            ExposedPorts = {
+              "8787/tcp" = { };
+            };
+            Volumes = {
+              "/data" = { };
+            };
+          };
+        };
+
       nixosModule = import ./nix/nixos-module.nix { inherit self; };
       hmModule = import ./nix/hm-module.nix { inherit self; };
     in
@@ -70,6 +105,9 @@
         {
           default = pkg;
           nixpkgs-notifier = pkg;
+        }
+        // nixpkgs.lib.optionalAttrs (builtins.elem system linuxSystems) {
+          dockerImage = mkDockerImage pkgs pkg;
         }
       );
 
@@ -104,7 +142,7 @@
       checks = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          lib = pkgs.lib;
+          lib = nixpkgs.lib;
           pkg = self.packages.${system}.default;
 
           hmStubModule = { lib, ... }: {
@@ -201,6 +239,7 @@
               svc = nixosEval.config.systemd.services.nixpkgs-notifier;
             in
             {
+              docker-image = self.packages.${system}.dockerImage;
               nixos-module-eval =
                 assert svc.serviceConfig.DynamicUser == true;
                 assert svc.serviceConfig.StateDirectory == "nixpkgs-notifier";

@@ -33,7 +33,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Add { .. }
         | Commands::List { .. }
         | Commands::Remove { .. }
-        | Commands::Events { .. } => {
+        | Commands::Events { .. }
+        | Commands::Poll => {
             let mut stdout = std::io::stdout();
             cli::run_client_command(&cli.api_url, &cli.command, &mut stdout).await?;
             stdout.flush().context("failed to flush stdout")?;
@@ -301,6 +302,13 @@ mod tests {
             command: Commands::List {
                 status: ItemStatusFilter::Active,
             },
+        })
+        .await
+        .unwrap();
+
+        run(Cli {
+            api_url: api_url.clone(),
+            command: Commands::Poll,
         })
         .await
         .unwrap();

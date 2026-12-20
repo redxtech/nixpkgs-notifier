@@ -5,7 +5,7 @@ use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 
 use crate::domain::{
-    AddItemRequest, ApiErrorBody, EventLogEntry, ItemStatusFilter, MilestoneEvent,
+    AddItemRequest, ApiErrorBody, EventLogEntry, ItemStatusFilter, MilestoneEvent, PollCycleReport,
     WatchedItemSummary,
 };
 
@@ -89,6 +89,8 @@ pub enum Commands {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Trigger an immediate GitHub poll cycle and webhook outbox flush.
+    Poll,
 }
 
 pub async fn run_client_command(
@@ -147,6 +149,16 @@ pub async fn run_client_command(
                 .await
                 .context("Failed to decode event log response from daemon")?;
             write_event_list(out, &events)?;
+        }
+        Commands::Poll => {
+            let url = format!("{base_url}/api/v1/poll");
+            let request = client.post(&url);
+            let response = send_request(request, api_url).await?;
+            let report: PollCycleReport = response
+                .json()
+                .await
+                .context("Failed to decode poll report response from daemon")?;
+            write_poll_report(out, &report)?;
         }
     }
 
@@ -288,6 +300,17 @@ fn write_event_list(out: &mut dyn Write, events: &[EventLogEntry]) -> std::io::R
     write_table(out, &headers, &rows)
 }
 
+fn write_poll_report(out: &mut dyn Write, report: &PollCycleReport) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "Poll complete: checked {} item(s), recorded {} milestone(s), sent {} notification(s), retried {} notification(s).",
+        report.items_checked,
+        report.milestones_recorded,
+        report.notifications_sent,
+        report.notifications_retried,
+    )
+}
+
 fn write_table<const N: usize>(
     out: &mut dyn Write,
     headers: &[&str; N],
@@ -333,7 +356,7 @@ mod tests {
     use axum::extract::{Path, Query, State};
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
-    use axum::routing::{delete, get};
+    use axum::routing::{delete, get, post};
     use axum::{Json, Router};
     use chrono::{TimeZone, Utc};
 
@@ -478,6 +501,21 @@ mod tests {
             other => panic!("expected Events, got {other:?}"),
         }
 
+        let poll_default = Cli::try_parse_from(["nixpkgs-notifier", "poll"]).unwrap();
+        assert_eq!(poll_default.api_url, DEFAULT_API_URL);
+        assert!(matches!(poll_default.command, Commands::Poll));
+
+        let poll_with_url = Cli::try_parse_from([
+            "nixpkgs-notifier",
+            "poll",
+            "--api-url",
+            "http://127.0.0.1:7777",
+        ])
+        .unwrap();
+        assert_eq!(poll_with_url.api_url, "http://127.0.0.1:7777");
+        assert!(matches!(poll_with_url.command, Commands::Poll));
+
+        assert!(Cli::try_parse_from(["nixpkgs-notifier", "poll", "unexpected-arg"]).is_err());
         assert!(Cli::try_parse_from(["nixpkgs-notifier", "list", "--status", "invalid"]).is_err());
     }
 
@@ -569,6 +607,9 @@ mod tests {
         events: Vec<EventLogEntry>,
         last_status_query: Option<String>,
         last_events_limit: Option<usize>,
+        poll_report: PollCycleReport,
+        fail_poll: bool,
+        poll_calls: usize,
     }
 
     async fn spawn_mock_daemon(state: Arc<Mutex<MockDaemonState>>) -> String {
@@ -634,10 +675,28 @@ mod tests {
             Json(slice)
         }
 
+        async fn trigger_poll(
+            State(state): State<Arc<Mutex<MockDaemonState>>>,
+        ) -> impl IntoResponse {
+            let mut guard = state.lock().unwrap();
+            guard.poll_calls += 1;
+            if guard.fail_poll {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(ApiErrorBody {
+                        error: "GitHub upstream error: HTTP 503".to_string(),
+                    }),
+                )
+                    .into_response();
+            }
+            (StatusCode::OK, Json(guard.poll_report.clone())).into_response()
+        }
+
         let app = Router::new()
             .route("/api/v1/items", get(list_items).post(add_item))
             .route("/api/v1/items/{number}", delete(remove_item))
             .route("/api/v1/events", get(list_events))
+            .route("/api/v1/poll", post(trigger_poll))
             .with_state(state);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -764,6 +823,34 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Daemon error (HTTP 404): item #351234 is not watched"
+        );
+
+        // Trigger manual poll and verify summary line formatting.
+        state.lock().unwrap().poll_report = PollCycleReport {
+            items_checked: 3,
+            milestones_recorded: 2,
+            notifications_sent: 1,
+            notifications_retried: 1,
+        };
+        let mut out = Vec::new();
+        run_client_command(&base_url_with_slash, &Commands::Poll, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Poll complete: checked 3 item(s), recorded 2 milestone(s), sent 1 notification(s), retried 1 notification(s).\n"
+        );
+        assert_eq!(state.lock().unwrap().poll_calls, 1);
+
+        // Poll error surfaces daemon ApiErrorBody cleanly.
+        state.lock().unwrap().fail_poll = true;
+        let mut out = Vec::new();
+        let poll_err = run_client_command(&base_url, &Commands::Poll, &mut out)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            poll_err.to_string(),
+            "Daemon error (HTTP 502): GitHub upstream error: HTTP 503"
         );
     }
 }

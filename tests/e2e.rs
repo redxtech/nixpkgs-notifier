@@ -14,7 +14,7 @@ use nixpkgs_notifier::db::Database;
 use nixpkgs_notifier::domain::{ItemStatusFilter, TrackingStatus};
 use nixpkgs_notifier::github::{GitHubApi, GitHubClient};
 use nixpkgs_notifier::notifier::{DiscordWebhookNotifier, Notifier};
-use nixpkgs_notifier::poller::Poller;
+use nixpkgs_notifier::poller::{PollCycleReport, Poller};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -1046,5 +1046,148 @@ async fn e2e_discord_429_retry_after_recovers_via_outbox_and_conditional_etags()
             .lines()
             .any(|l| l.contains("#202") && l.contains("pr_closed") && l.contains("delivered")),
         "expected #202 pr_closed delivered:\n{delivered_events}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_manual_poll_endpoint_and_cli_subcommand_triggers_cycle_and_outbox_flush() {
+    let mut initial_github = MockGitHubState::new(TEST_GITHUB_TOKEN);
+    initial_github.insert_issue(MockIssue::open(
+        301,
+        "nixos/openssh: race on socket activation",
+    ));
+    initial_github.insert_pull(MockPull::open(
+        302,
+        "curl: backport CVE fix",
+        "release-26.05",
+    ));
+
+    // Configure Mock Discord to rate-limit the first webhook attempt with HTTP 429 + Retry-After: 1.
+    let harness = E2eHarness::start(initial_github, 1).await;
+
+    harness
+        .run_cli(Commands::Add {
+            input: "#301".into(),
+        })
+        .await;
+    harness
+        .run_cli(Commands::Add {
+            input: "https://github.com/NixOS/nixpkgs/pull/302".into(),
+        })
+        .await;
+
+    // 1. CLI `poll` when upstream items are unchanged.
+    let unchanged_cli = harness.run_cli(Commands::Poll).await;
+    assert_eq!(
+        unchanged_cli,
+        "Poll complete: checked 2 item(s), recorded 0 milestone(s), sent 0 notification(s), retried 0 notification(s).\n"
+    );
+    assert!(
+        harness.github_state.lock().unwrap().not_modified_hits >= 2,
+        "expected conditional ETag 304 hits during manual CLI poll"
+    );
+
+    // 2. Upstream transitions: issue #301 closes and release PR #302 merges.
+    // Direct HTTP `POST /api/v1/poll` runs a serialized cycle: one notification hits 429 (retried),
+    // the other succeeds immediately (sent).
+    {
+        let mut gh = harness.github_state.lock().unwrap();
+        gh.close_issue(301);
+        gh.merge_pull(302, "sha302");
+    }
+
+    let http_client = reqwest::Client::new();
+    let index_resp = http_client
+        .get(format!("{}/", harness.daemon_url))
+        .send()
+        .await
+        .expect("GET / web dashboard");
+    assert_eq!(index_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        index_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    let index_html = index_resp.text().await.expect("read index.html body");
+    assert!(index_html.contains("nixpkgs-notifier"));
+    assert!(index_html.contains("/assets/app.js"));
+
+    for (asset_path, expected_ct) in [
+        ("/assets/styles.css", "text/css; charset=utf-8"),
+        ("/assets/app.js", "text/javascript; charset=utf-8"),
+        ("/assets/icon.svg", "image/svg+xml"),
+    ] {
+        let asset_resp = http_client
+            .get(format!("{}{asset_path}", harness.daemon_url))
+            .send()
+            .await
+            .expect("GET embedded web asset");
+        assert_eq!(asset_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            asset_resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_ct)
+        );
+    }
+
+    let poll_resp = http_client
+        .post(format!("{}/api/v1/poll", harness.daemon_url))
+        .send()
+        .await
+        .expect("send POST /api/v1/poll");
+    assert_eq!(poll_resp.status(), reqwest::StatusCode::OK);
+    let report: PollCycleReport = poll_resp
+        .json()
+        .await
+        .expect("decode PollCycleReport JSON from POST /api/v1/poll");
+    assert_eq!(
+        report,
+        PollCycleReport {
+            items_checked: 2,
+            milestones_recorded: 2,
+            notifications_sent: 1,
+            notifications_retried: 1,
+        }
+    );
+    assert_eq!(harness.discord_request_count(), 2);
+    assert_eq!(harness.delivered_embeds().len(), 1);
+
+    // 3. Wait past Retry-After: 1s, then run `nixpkgs-notifier poll` CLI subcommand to flush the outbox.
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    let flush_cli = harness.run_cli(Commands::Poll).await;
+    assert_eq!(
+        flush_cli,
+        "Poll complete: checked 0 item(s), recorded 0 milestone(s), sent 1 notification(s), retried 0 notification(s).\n"
+    );
+
+    let embeds = harness.delivered_embeds();
+    assert_eq!(embeds.len(), 2);
+    assert!(
+        embeds
+            .iter()
+            .any(|e| e.url.ends_with("/issues/301") && e.milestone == "issue_closed")
+    );
+    assert!(
+        embeds
+            .iter()
+            .any(|e| e.url.ends_with("/pull/302") && e.milestone == "pr_merged")
+    );
+
+    let events_out = harness.run_cli(Commands::Events { limit: 10 }).await;
+    assert!(
+        events_out
+            .lines()
+            .any(|l| l.contains("#301") && l.contains("issue_closed") && l.contains("delivered")),
+        "expected delivered #301 row:\n{events_out}"
+    );
+    assert!(
+        events_out
+            .lines()
+            .any(|l| l.contains("#302") && l.contains("pr_merged") && l.contains("delivered")),
+        "expected delivered #302 row:\n{events_out}"
     );
 }

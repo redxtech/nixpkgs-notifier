@@ -432,6 +432,14 @@ pub struct ApiErrorBody {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollCycleReport {
+    pub items_checked: usize,
+    pub milestones_recorded: usize,
+    pub notifications_sent: usize,
+    pub notifications_retried: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisterOutcome {
     pub summary: WatchedItemSummary,
@@ -459,6 +467,9 @@ pub trait ItemService: Send + Sync {
     ) -> Result<Vec<WatchedItemSummary>, ServiceError>;
     async fn remove_item(&self, number: u64) -> Result<bool, ServiceError>;
     async fn list_events(&self, limit: usize) -> Result<Vec<EventLogEntry>, ServiceError>;
+    async fn trigger_poll(&self) -> Result<PollCycleReport, ServiceError> {
+        Ok(PollCycleReport::default())
+    }
 }
 
 #[cfg(test)]

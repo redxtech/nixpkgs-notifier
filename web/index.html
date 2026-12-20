@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>nixpkgs-notifier</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="brand">
+        <img
+          class="brand-logo"
+          src="/assets/icon.svg"
+          alt="nixpkgs-notifier icon"
+          width="42"
+          height="42"
+        >
+        <div class="brand-copy">
+          <div class="brand-title-row">
+            <h1 class="brand-title">nixpkgs-notifier</h1>
+            <span class="repo-chip">NixOS/nixpkgs</span>
+          </div>
+          <p class="brand-subtitle">
+            Track pull requests, issues, and unstable channel landings.
+          </p>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <div class="sync-status">
+          <div
+            id="health-badge"
+            class="health-badge is-checking"
+            role="status"
+            aria-live="polite"
+          >
+            <span class="health-dot" aria-hidden="true"></span>
+            <span id="health-text">Checking daemon...</span>
+          </div>
+          <span id="last-synced" class="last-synced">Not synced yet</span>
+        </div>
+
+        <button id="poll-btn" type="button" class="btn btn-secondary poll-btn">
+          <svg
+            class="poll-icon"
+            viewBox="0 0 16 16"
+            width="15"
+            height="15"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.75"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72" />
+            <path d="M13.5 2.5v2.75h-2.75" />
+          </svg>
+          <span id="poll-btn-label">Poll Now</span>
+        </button>
+      </div>
+    </header>
+
+    <div
+      id="status-banner"
+      class="banner status-banner"
+      role="status"
+      aria-live="polite"
+      hidden
+    >
+      <span id="status-banner-text" class="banner-text"></span>
+      <button
+        id="status-banner-close"
+        type="button"
+        class="banner-close"
+        aria-label="Dismiss notification"
+      >
+        &times;
+      </button>
+    </div>
+
+    <main class="app-main">
+      <section class="panel ingest-panel" aria-labelledby="ingest-heading">
+        <div class="ingest-header">
+          <h2 id="ingest-heading" class="ingest-title">
+            Watch a pull request or issue
+          </h2>
+          <p class="ingest-hint">
+            Enter a bare number, <code>#number</code>, or a
+            <code>NixOS/nixpkgs</code> GitHub URL.
+          </p>
+        </div>
+
+        <form id="ingest-form" class="ingest-form" novalidate>
+          <label for="ingest-input" class="sr-only">
+            Pull request or issue number or URL
+          </label>
+          <input
+            id="ingest-input"
+            name="input"
+            type="text"
+            class="ingest-input"
+            placeholder="351234, #351234, or https://github.com/NixOS/nixpkgs/pull/351234"
+            autocomplete="off"
+            spellcheck="false"
+          >
+          <button id="ingest-submit" type="submit" class="btn btn-primary ingest-submit">
+            Watch
+          </button>
+        </form>
+
+        <div
+          id="ingest-feedback"
+          class="banner ingest-feedback"
+          role="alert"
+          hidden
+        >
+          <span id="ingest-feedback-text" class="banner-text"></span>
+          <button
+            id="ingest-feedback-close"
+            type="button"
+            class="banner-close"
+            aria-label="Dismiss message"
+          >
+            &times;
+          </button>
+        </div>
+      </section>
+
+      <section class="panel items-panel" aria-labelledby="items-heading">
+        <div class="panel-header items-header">
+          <div class="panel-title-group">
+            <h2 id="items-heading" class="panel-title">Watched Items</h2>
+          </div>
+
+          <div class="items-toolbar">
+            <div
+              class="segmented-tabs"
+              role="tablist"
+              aria-label="Filter watched items by tracking status"
+            >
+              <button
+                type="button"
+                role="tab"
+                id="tab-active"
+                class="tab-btn is-active"
+                data-status="active"
+                aria-selected="true"
+              >
+                <span>Active</span>
+                <span id="count-active" class="tab-count">0</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="tab-completed"
+                class="tab-btn"
+                data-status="completed"
+                aria-selected="false"
+              >
+                <span>Completed</span>
+                <span id="count-completed" class="tab-count">0</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="tab-all"
+                class="tab-btn"
+                data-status="all"
+                aria-selected="false"
+              >
+                <span>All</span>
+                <span id="count-all" class="tab-count">0</span>
+              </button>
+            </div>
+
+            <div class="search-field">
+              <svg
+                class="search-icon"
+                viewBox="0 0 16 16"
+                width="14"
+                height="14"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="7" cy="7" r="4.5" />
+                <path d="M10.5 10.5L14 14" />
+              </svg>
+              <label for="search-input" class="sr-only">
+                Filter by number, title, or base branch
+              </label>
+              <input
+                id="search-input"
+                type="search"
+                class="search-input"
+                placeholder="Filter #number, title, branch..."
+                autocomplete="off"
+                spellcheck="false"
+              >
+              <button
+                id="search-clear"
+                type="button"
+                class="search-clear"
+                aria-label="Clear filter"
+                hidden
+              >
+                &times;
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div id="items-container" class="items-list" aria-live="polite">
+          <div class="empty-state">
+            <p class="empty-title">Loading watched items...</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel events-panel" aria-labelledby="events-heading">
+        <div class="panel-header events-header">
+          <div class="panel-title-group">
+            <h2 id="events-heading" class="panel-title">Milestone Event Log</h2>
+            <span class="panel-caption">Latest 50 transitions</span>
+          </div>
+          <span id="events-count" class="meta-pill">0 events</span>
+        </div>
+
+        <div id="events-container" class="events-container">
+          <div class="empty-state">
+            <p class="empty-title">Loading milestone events...</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

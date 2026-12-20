@@ -1,6 +1,6 @@
 use crate::domain::{
-    AddItemRequest, ApiErrorBody, EventLogEntry, ItemService, ItemStatusFilter, ServiceError,
-    WatchedItemSummary,
+    AddItemRequest, ApiErrorBody, EventLogEntry, ItemService, ItemStatusFilter, PollCycleReport,
+    ServiceError, WatchedItemSummary,
 };
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
@@ -113,7 +113,9 @@ pub fn build_router(service: Arc<dyn ItemService>) -> Router {
         .route("/api/v1/items", post(add_item).get(list_items))
         .route("/api/v1/items/{number}", delete(remove_item))
         .route("/api/v1/events", get(list_events))
+        .route("/api/v1/poll", post(trigger_poll))
         .with_state(service)
+        .merge(crate::web::build_web_router())
 }
 
 pub async fn seed_configured_items(service: &dyn ItemService, watch_inputs: &[String]) -> usize {
@@ -215,6 +217,13 @@ async fn list_events(
     Ok(Json(events))
 }
 
+async fn trigger_poll(
+    State(service): State<Arc<dyn ItemService>>,
+) -> Result<Json<PollCycleReport>, ApiError> {
+    let report = service.trigger_poll().await?;
+    Ok(Json(report))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +253,9 @@ mod tests {
         events: Vec<EventLogEntry>,
         simulated_errors: HashMap<u64, SimulatedError>,
         last_events_limit: Option<usize>,
+        poll_report: PollCycleReport,
+        simulated_poll_error: Option<SimulatedError>,
+        poll_calls: usize,
     }
 
     #[derive(Debug, Default)]
@@ -274,6 +286,18 @@ mod tests {
 
         fn last_events_limit(&self) -> Option<usize> {
             self.state.lock().unwrap().last_events_limit
+        }
+
+        fn set_poll_report(&self, report: PollCycleReport) {
+            self.state.lock().unwrap().poll_report = report;
+        }
+
+        fn set_simulated_poll_error(&self, err: Option<SimulatedError>) {
+            self.state.lock().unwrap().simulated_poll_error = err;
+        }
+
+        fn poll_calls(&self) -> usize {
+            self.state.lock().unwrap().poll_calls
         }
     }
 
@@ -425,6 +449,25 @@ mod tests {
             let mut guard = self.state.lock().unwrap();
             guard.last_events_limit = Some(limit);
             Ok(guard.events.iter().take(limit).cloned().collect())
+        }
+
+        async fn trigger_poll(&self) -> Result<PollCycleReport, ServiceError> {
+            let mut guard = self.state.lock().unwrap();
+            guard.poll_calls += 1;
+            if let Some(sim) = &guard.simulated_poll_error {
+                return match sim {
+                    SimulatedError::NotFound => {
+                        Err(ServiceError::NotFound("resource missing".to_string()))
+                    }
+                    SimulatedError::Upstream => Err(ServiceError::Upstream(
+                        "HTTP 503 from GitHub during poll".to_string(),
+                    )),
+                    SimulatedError::Internal => {
+                        Err(ServiceError::Internal("sqlite poll failure".to_string()))
+                    }
+                };
+            }
+            Ok(guard.poll_report.clone())
         }
     }
 
@@ -705,5 +748,39 @@ mod tests {
         let stored = service.list_items(ItemStatusFilter::All).await.unwrap();
         let numbers: Vec<u64> = stored.into_iter().map(|s| s.item.number).collect();
         assert_eq!(numbers, vec![351000, 351234, 351235]);
+    }
+
+    #[tokio::test]
+    async fn post_poll_returns_200_report_and_maps_service_errors() {
+        let service = Arc::new(MockItemService::new());
+        let expected_report = PollCycleReport {
+            items_checked: 4,
+            milestones_recorded: 2,
+            notifications_sent: 1,
+            notifications_retried: 1,
+        };
+        service.set_poll_report(expected_report.clone());
+        let router = build_router(service.clone());
+
+        let (status_ok, body_ok) = send_request(&router, Method::POST, "/api/v1/poll", None).await;
+        assert_eq!(status_ok, StatusCode::OK);
+        let decoded: PollCycleReport = serde_json::from_slice(&body_ok).unwrap();
+        assert_eq!(decoded, expected_report);
+        assert_eq!(service.poll_calls(), 1);
+
+        service.set_simulated_poll_error(Some(SimulatedError::Upstream));
+        let (status_upstream, body_upstream) =
+            send_request(&router, Method::POST, "/api/v1/poll", None).await;
+        assert_eq!(status_upstream, StatusCode::BAD_GATEWAY);
+        let err_upstream: ApiErrorBody = serde_json::from_slice(&body_upstream).unwrap();
+        assert!(err_upstream.error.contains("GitHub upstream error"));
+
+        service.set_simulated_poll_error(Some(SimulatedError::Internal));
+        let (status_internal, body_internal) =
+            send_request(&router, Method::POST, "/api/v1/poll", None).await;
+        assert_eq!(status_internal, StatusCode::INTERNAL_SERVER_ERROR);
+        let err_internal: ApiErrorBody = serde_json::from_slice(&body_internal).unwrap();
+        assert!(err_internal.error.contains("internal error"));
+        assert_eq!(service.poll_calls(), 3);
     }
 }

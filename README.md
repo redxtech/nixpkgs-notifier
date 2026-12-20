@@ -4,7 +4,7 @@
 
 `nixpkgs-notifier` tracks `NixOS/nixpkgs` pull requests and issues and sends Discord webhook notifications when milestones occur.
 
-One Rust binary runs both the background polling daemon and the local command-line client. The daemon stores state and pending webhook deliveries in SQLite.
+One Rust binary runs the background polling daemon, the embedded web dashboard, and the local command-line client. The daemon stores state and pending webhook deliveries in SQLite.
 
 ## Tracked milestones
 
@@ -17,6 +17,17 @@ Pull requests on `master`, `staging`, or `staging-next` track channel propagatio
 - `pr_nixos_unstable` records that the merge commit reached `nixos-unstable`.
 - `pr_closed` records that a pull request closed without merge.
 - `issue_closed` records that an issue closed on GitHub.
+
+## Web dashboard
+
+`nixpkgs-notifier serve` serves an embedded web dashboard at `http://127.0.0.1:8787/` or at your configured `listenAddress`. The compiled binary embeds the HTML shell, stylesheet, JavaScript module, and icon under `GET /` and `/assets/*`.
+
+Use the dashboard from any browser to manage watched items and inspect activity.
+
+- Add pull requests and issues by bare number, `#number`, or `NixOS/nixpkgs` GitHub URL.
+- Filter watched items across `active`, `completed`, and `all` tabs, or search by number and title.
+- Inspect milestone progress pipelines, open GitHub and PR tracker links, and remove watched items.
+- Trigger an immediate poll cycle and view recent transitions and delivery states in the milestone event log.
 
 ## Command-line usage
 
@@ -52,11 +63,15 @@ nixpkgs-notifier add https://github.com/NixOS/nixpkgs/pull/351236
 nixpkgs-notifier list
 nixpkgs-notifier list --status completed
 nixpkgs-notifier list --status all
+# Trigger an immediate GitHub poll cycle and webhook outbox flush
+nixpkgs-notifier poll
 # View recent milestone events and webhook delivery states
 nixpkgs-notifier events --limit 20
 # Stop watching an item
 nixpkgs-notifier remove 351234
 ```
+
+Run `nixpkgs-notifier poll` to execute an immediate GitHub poll cycle and flush pending Discord webhook deliveries.
 
 Client subcommands talk to `http://127.0.0.1:8787` by default. Pass `--api-url` or export `NIXPKGS_NOTIFIER_API_URL` to target another daemon address.
 
@@ -72,6 +87,7 @@ The daemon serves a local JSON API under `/api/v1`. Failed requests return an ap
 - `POST /api/v1/items` registers an item from `{"input": "351234"}` and returns HTTP `201` or `200` with item metadata.
 - `GET /api/v1/items` returns watched items filtered by `?status=active`, `completed`, or `all` (default `active`).
 - `DELETE /api/v1/items/{number}` removes an item by number and returns HTTP `204`, or HTTP `404` when absent.
+- `POST /api/v1/poll` runs an immediate GitHub poll and outbox flush and returns `items_checked`, `milestones_recorded`, `notifications_sent`, and `notifications_retried`.
 - `GET /api/v1/events` returns milestone events newest first, bounded by optional `?limit=<count>`.
 - `GET /api/v1/health` returns HTTP `200` with `{"status": "ok"}`.
 
@@ -82,6 +98,7 @@ curl -sS -X POST http://127.0.0.1:8787/api/v1/items \
   -H "Content-Type: application/json" \
   -d '{"input": "https://github.com/NixOS/nixpkgs/pull/351234"}'
 curl -sS "http://127.0.0.1:8787/api/v1/items?status=active"
+curl -sS -X POST http://127.0.0.1:8787/api/v1/poll
 curl -sS "http://127.0.0.1:8787/api/v1/events?limit=20"
 curl -sS -X DELETE http://127.0.0.1:8787/api/v1/items/351234
 curl -sS http://127.0.0.1:8787/api/v1/health
@@ -163,6 +180,32 @@ When `listenAddress` differs from `"127.0.0.1:8787"`, both modules export `NIXPK
   };
 }
 ```
+
+## Docker container
+
+On Linux (`x86_64-linux` and `aarch64-linux`), `flake.nix` exports a layered OCI container tarball at `packages.<system>.dockerImage`. The image runs `nixpkgs-notifier serve` on `0.0.0.0:8787` with TLS certificates, `/data/state.db` storage, and no embedded secrets.
+
+Build and load the container image into Docker.
+
+```bash
+nix build .#dockerImage && docker load < result
+```
+
+Run the container with a persistent `/data` volume and runtime-mounted secret files. Omit the GitHub token mount and `NIXPKGS_NOTIFIER_GITHUB_TOKEN_FILE` variable when you do not use a token.
+
+```bash
+docker run -d \
+  --name nixpkgs-notifier \
+  -p 127.0.0.1:8787:8787 \
+  -v nixpkgs-notifier-data:/data \
+  -v /run/secrets/discord-webhook:/run/secrets/discord-webhook:ro \
+  -v /run/secrets/github-token:/run/secrets/github-token:ro \
+  -e NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL_FILE=/run/secrets/discord-webhook \
+  -e NIXPKGS_NOTIFIER_GITHUB_TOKEN_FILE=/run/secrets/github-token \
+  nixpkgs-notifier:latest
+```
+
+Publish `-p 127.0.0.1:8787:8787` to expose the web dashboard and HTTP API on host loopback only.
 
 ## Development
 

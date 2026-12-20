@@ -1,0 +1,1180 @@
+const AUTO_REFRESH_INTERVAL_MS = 15_000;
+const EVENTS_LIMIT = 50;
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+const MILESTONE_META = {
+  pr_merged: {
+    label: "Merged",
+    detail: "Pull request merged (pr_merged)",
+  },
+  pr_nixpkgs_unstable: {
+    label: "nixpkgs-unstable",
+    detail: "Landed in nixpkgs-unstable (pr_nixpkgs_unstable)",
+  },
+  pr_nixos_unstable: {
+    label: "nixos-unstable",
+    detail: "Landed in nixos-unstable (pr_nixos_unstable)",
+  },
+  pr_closed: {
+    label: "Closed (unmerged)",
+    detail: "Pull request closed without merge (pr_closed)",
+  },
+  issue_closed: {
+    label: "Issue closed",
+    detail: "Issue closed (issue_closed)",
+  },
+};
+
+const DELIVERY_META = {
+  delivered: {
+    label: "Delivered",
+    detail: "Webhook delivered (delivered)",
+  },
+  pending: {
+    label: "Pending",
+    detail: "Queued for webhook delivery (pending)",
+  },
+  skipped_baseline: {
+    label: "Baseline",
+    detail: "Recorded at watch time. No notification sent (skipped_baseline).",
+  },
+};
+
+const state = {
+  items: [],
+  events: [],
+  hasLoadedOnce: false,
+  loadError: null,
+  statusFilter: "active",
+  searchQuery: "",
+  isPolling: false,
+  isSubmitting: false,
+  removingNumbers: new Set(),
+  refreshSeq: 0,
+  refreshInFlight: false,
+};
+
+const dom = {
+  healthBadge: document.getElementById("health-badge"),
+  healthText: document.getElementById("health-text"),
+  lastSynced: document.getElementById("last-synced"),
+  pollBtn: document.getElementById("poll-btn"),
+  pollBtnLabel: document.getElementById("poll-btn-label"),
+  statusBanner: document.getElementById("status-banner"),
+  statusBannerText: document.getElementById("status-banner-text"),
+  statusBannerClose: document.getElementById("status-banner-close"),
+  ingestForm: document.getElementById("ingest-form"),
+  ingestInput: document.getElementById("ingest-input"),
+  ingestSubmit: document.getElementById("ingest-submit"),
+  ingestFeedback: document.getElementById("ingest-feedback"),
+  ingestFeedbackText: document.getElementById("ingest-feedback-text"),
+  ingestFeedbackClose: document.getElementById("ingest-feedback-close"),
+  tabs: Array.from(document.querySelectorAll(".tab-btn[data-status]")),
+  countActive: document.getElementById("count-active"),
+  countCompleted: document.getElementById("count-completed"),
+  countAll: document.getElementById("count-all"),
+  searchInput: document.getElementById("search-input"),
+  searchClear: document.getElementById("search-clear"),
+  itemsContainer: document.getElementById("items-container"),
+  eventsCount: document.getElementById("events-count"),
+  eventsContainer: document.getElementById("events-container"),
+};
+
+/**
+ * Create a DOM element safely without innerHTML.
+ */
+function el(tag, attrs = null, children = null) {
+  const node = document.createElement(tag);
+
+  if (attrs) {
+    for (const [key, value] of Object.entries(attrs)) {
+      if (value === null || value === undefined || value === false) {
+        continue;
+      }
+      if (key === "className") {
+        node.className = String(value);
+      } else if (key === "textContent") {
+        node.textContent = String(value);
+      } else if (key === "dataset" && typeof value === "object") {
+        for (const [dKey, dVal] of Object.entries(value)) {
+          if (dVal !== null && dVal !== undefined) {
+            node.dataset[dKey] = String(dVal);
+          }
+        }
+      } else if (key.startsWith("on") && typeof value === "function") {
+        node.addEventListener(key.slice(2).toLowerCase(), value);
+      } else if (value === true) {
+        node.setAttribute(key, "");
+      } else {
+        node.setAttribute(key, String(value));
+      }
+    }
+  }
+
+  appendChildren(node, children);
+  return node;
+}
+
+function appendChildren(parent, children) {
+  if (children === null || children === undefined || children === false) {
+    return;
+  }
+  if (Array.isArray(children)) {
+    for (const child of children) {
+      appendChildren(parent, child);
+    }
+    return;
+  }
+  if (children instanceof Node) {
+    parent.appendChild(children);
+    return;
+  }
+  parent.appendChild(document.createTextNode(String(children)));
+}
+
+/**
+ * Validate external URLs before assigning to an anchor href.
+ * Rejects any scheme other than http:// or https://.
+ */
+function safeExternalUrl(rawUrl) {
+  if (typeof rawUrl !== "string") {
+    return null;
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.href;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function createExternalLinkOrSpan(rawUrl, text, linkClass, spanClass = linkClass) {
+  const validHref = safeExternalUrl(rawUrl);
+  if (validHref) {
+    return el("a", {
+      href: validHref,
+      target: "_blank",
+      rel: "noopener noreferrer",
+      className: linkClass,
+      textContent: text,
+    });
+  }
+  return el("span", {
+    className: spanClass,
+    textContent: text,
+  });
+}
+
+function pluralize(count, singular, plural = `${singular}s`) {
+  return count === 1 ? singular : plural;
+}
+
+function formatKindLabel(kind) {
+  return kind === "issue" ? "Issue" : "PR";
+}
+
+const shortDateFormatter = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+
+const shortDateWithYearFormatter = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "short",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+
+const syncClockFormatter = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+
+function formatDisplayTimestamp(isoString) {
+  if (!isoString) {
+    return "—";
+  }
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) {
+    return String(isoString);
+  }
+  const now = new Date();
+  if (date.getFullYear() !== now.getFullYear()) {
+    return shortDateWithYearFormatter.format(date);
+  }
+  return shortDateFormatter.format(date);
+}
+
+function formatUtcTimestamp(isoString) {
+  if (!isoString) {
+    return "unknown time";
+  }
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) {
+    return String(isoString);
+  }
+  return date.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
+}
+
+function showBanner(container, textNode, variant, message) {
+  container.className = container.classList.contains("ingest-feedback")
+    ? `banner ingest-feedback banner-${variant}`
+    : `banner status-banner banner-${variant}`;
+  textNode.textContent = message;
+  container.hidden = false;
+}
+
+function hideBanner(container) {
+  container.hidden = true;
+}
+
+async function parseErrorMessage(response) {
+  const fallback = `Request failed (HTTP ${response.status}).`;
+  try {
+    const text = await response.text();
+    if (!text) {
+      return fallback;
+    }
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed.error === "string" && parsed.error.trim()) {
+        return parsed.error.trim();
+      }
+    } catch {
+      return text.trim().slice(0, 280) || fallback;
+    }
+  } catch {
+    return fallback;
+  }
+  return fallback;
+}
+
+async function requestJson(url, options = {}) {
+  const headers = new Headers(options.headers || {});
+  headers.set("Accept", "application/json");
+  if (options.body !== undefined && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const response = await fetch(url, {
+    ...options,
+    headers,
+  });
+
+  if (!response.ok) {
+    const errorMessage = await parseErrorMessage(response);
+    const error = new Error(errorMessage);
+    error.status = response.status;
+    throw error;
+  }
+
+  if (response.status === 204) {
+    return { status: response.status, data: null };
+  }
+
+  const data = await response.json();
+  return { status: response.status, data };
+}
+
+function setHealthIndicator(isHealthy) {
+  if (isHealthy) {
+    dom.healthBadge.className = "health-badge is-online";
+    dom.healthText.textContent = "Daemon online";
+  } else {
+    dom.healthBadge.className = "health-badge is-offline";
+    dom.healthText.textContent = "Daemon unreachable";
+  }
+}
+
+function updateLastSyncedTimestamp(date) {
+  dom.lastSynced.textContent = `Last synced ${syncClockFormatter.format(date)}`;
+  dom.lastSynced.title = formatUtcTimestamp(date.toISOString());
+}
+
+async function refreshHealth() {
+  try {
+    const { data } = await requestJson("/api/v1/health");
+    const ok = Boolean(data && data.status === "ok");
+    setHealthIndicator(ok);
+    return ok;
+  } catch {
+    setHealthIndicator(false);
+    return false;
+  }
+}
+
+async function refreshDashboard({ silent = false } = {}) {
+  if (state.refreshInFlight && silent) {
+    return;
+  }
+  const seq = ++state.refreshSeq;
+  state.refreshInFlight = true;
+
+  try {
+    const [healthResult, itemsResult, eventsResult] = await Promise.allSettled([
+      requestJson("/api/v1/health"),
+      requestJson("/api/v1/items?status=all"),
+      requestJson(`/api/v1/events?limit=${EVENTS_LIMIT}`),
+    ]);
+
+    if (seq !== state.refreshSeq) {
+      return;
+    }
+
+    const healthOk =
+      healthResult.status === "fulfilled" &&
+      Boolean(healthResult.value.data && healthResult.value.data.status === "ok");
+
+    let dataLoaded = false;
+    let firstError = null;
+
+    if (itemsResult.status === "fulfilled" && Array.isArray(itemsResult.value.data)) {
+      state.items = itemsResult.value.data;
+      dataLoaded = true;
+    } else if (itemsResult.status === "rejected") {
+      firstError = itemsResult.reason;
+    }
+
+    if (eventsResult.status === "fulfilled" && Array.isArray(eventsResult.value.data)) {
+      state.events = eventsResult.value.data;
+      dataLoaded = true;
+    } else if (!firstError && eventsResult.status === "rejected") {
+      firstError = eventsResult.reason;
+    }
+
+    setHealthIndicator(healthOk || (dataLoaded && !firstError));
+
+    if (firstError) {
+      state.loadError = firstError.message || "Could not contact the daemon.";
+      if (!silent) {
+        showBanner(
+          dom.statusBanner,
+          dom.statusBannerText,
+          "error",
+          `Could not refresh data: ${state.loadError}`
+        );
+      }
+    } else {
+      state.loadError = null;
+      state.hasLoadedOnce = true;
+      updateLastSyncedTimestamp(new Date());
+    }
+
+    renderItemsSection();
+    renderEventsSection();
+  } finally {
+    if (seq === state.refreshSeq) {
+      state.refreshInFlight = false;
+    }
+  }
+}
+
+function itemMatchesSearch(item, rawQuery) {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) {
+    return true;
+  }
+  const numberText = String(item.number ?? "");
+  const hashNumberText = `#${numberText}`;
+  const titleText = String(item.title ?? "").toLowerCase();
+  const baseText = String(item.base_ref ?? "").toLowerCase();
+  const shaText = String(item.merge_commit_sha ?? "").toLowerCase();
+
+  return (
+    hashNumberText.includes(query) ||
+    numberText.includes(query) ||
+    titleText.includes(query) ||
+    baseText.includes(query) ||
+    shaText.includes(query)
+  );
+}
+
+function describeMilestoneOutcome(ev) {
+  if (ev.is_baseline || ev.delivery_status === "skipped_baseline") {
+    return "Baseline (recorded when added, no notification sent)";
+  }
+  if (ev.delivery_status === "delivered") {
+    return ev.delivered_at
+      ? `Notified at ${formatUtcTimestamp(ev.delivered_at)}`
+      : "Notified";
+  }
+  if (ev.delivery_status === "pending") {
+    return ev.last_error
+      ? `Notification pending (last error: ${ev.last_error})`
+      : "Notification pending";
+  }
+  return String(ev.delivery_status || "Recorded");
+}
+
+function buildReachedStageTitle(label, ev) {
+  return `${label} — Reached ${formatUtcTimestamp(ev.reached_at)} • ${describeMilestoneOutcome(ev)}`;
+}
+
+function buildPipelineStage({
+  label,
+  statusClass,
+  toneClass = "",
+  indicator,
+  title,
+  isBaseline = false,
+}) {
+  const classes = ["pipeline-stage", statusClass, toneClass]
+    .filter(Boolean)
+    .join(" ");
+
+  return el("div", { className: classes, title }, [
+    el("span", {
+      className: "stage-indicator",
+      "aria-hidden": "true",
+      textContent: indicator,
+    }),
+    el("span", { textContent: label }),
+    isBaseline
+      ? el("span", { className: "stage-subtag", textContent: "baseline" })
+      : null,
+  ]);
+}
+
+function buildArrow() {
+  return el("span", {
+    className: "pipeline-arrow",
+    "aria-hidden": "true",
+    textContent: "→",
+  });
+}
+
+function renderMilestonePipeline(item) {
+  const milestones = Array.isArray(item.milestones) ? item.milestones : [];
+  const byMilestone = new Map();
+  for (const ev of milestones) {
+    if (ev && typeof ev.milestone === "string") {
+      byMilestone.set(ev.milestone, ev);
+    }
+  }
+
+  const nodes = [];
+
+  if (item.kind === "issue") {
+    const closedEvent = byMilestone.get("issue_closed");
+    const isClosed = Boolean(closedEvent) || item.state === "closed";
+
+    nodes.push(
+      buildPipelineStage({
+        label: "Open",
+        statusClass: isClosed ? "is-past" : "is-current",
+        indicator: isClosed ? "✓" : "●",
+        title: isClosed ? "Issue opened before closure" : "Issue is open",
+      }),
+      buildArrow(),
+      closedEvent
+        ? buildPipelineStage({
+            label: "Closed",
+            statusClass: "is-reached",
+            toneClass: "tone-issue",
+            indicator: "✓",
+            title: buildReachedStageTitle("Closed", closedEvent),
+            isBaseline: Boolean(closedEvent.is_baseline),
+          })
+        : buildPipelineStage({
+            label: "Closed",
+            statusClass: isClosed ? "is-reached" : "is-pending",
+            toneClass: isClosed ? "tone-issue" : "",
+            indicator: isClosed ? "✓" : "○",
+            title: isClosed ? "Closed" : "Closed — Waiting for issue closure",
+          })
+    );
+  } else if (byMilestone.has("pr_closed")) {
+    const closedPrEvent = byMilestone.get("pr_closed");
+    nodes.push(
+      buildPipelineStage({
+        label: "Closed (unmerged)",
+        statusClass: "is-reached",
+        toneClass: "tone-unmerged",
+        indicator: "✕",
+        title: buildReachedStageTitle("Closed (unmerged)", closedPrEvent),
+        isBaseline: Boolean(closedPrEvent.is_baseline),
+      })
+    );
+  } else if (item.tracks_unstable) {
+    const stages = [
+      { key: "pr_merged", label: "Merged", tone: "tone-teal" },
+      {
+        key: "pr_nixpkgs_unstable",
+        label: "nixpkgs-unstable",
+        tone: "tone-nixpkgs",
+      },
+      {
+        key: "pr_nixos_unstable",
+        label: "nixos-unstable",
+        tone: "tone-nixos",
+      },
+    ];
+
+    stages.forEach((stage, index) => {
+      if (index > 0) {
+        nodes.push(buildArrow());
+      }
+      const ev = byMilestone.get(stage.key);
+      if (ev) {
+        nodes.push(
+          buildPipelineStage({
+            label: stage.label,
+            statusClass: "is-reached",
+            toneClass: stage.tone,
+            indicator: "✓",
+            title: buildReachedStageTitle(stage.label, ev),
+            isBaseline: Boolean(ev.is_baseline),
+          })
+        );
+      } else {
+        nodes.push(
+          buildPipelineStage({
+            label: stage.label,
+            statusClass: "is-pending",
+            indicator: "○",
+            title: `${stage.label} — Not reached yet`,
+          })
+        );
+      }
+    });
+  } else {
+    const targetBranch = item.base_ref || "release";
+    const stageLabel = `Merged (${targetBranch})`;
+    const mergedEvent = byMilestone.get("pr_merged");
+    if (mergedEvent) {
+      nodes.push(
+        buildPipelineStage({
+          label: stageLabel,
+          statusClass: "is-reached",
+          toneClass: "tone-teal",
+          indicator: "✓",
+          title: buildReachedStageTitle(stageLabel, mergedEvent),
+          isBaseline: Boolean(mergedEvent.is_baseline),
+        })
+      );
+    } else {
+      nodes.push(
+        buildPipelineStage({
+          label: stageLabel,
+          statusClass: "is-pending",
+          indicator: "○",
+          title: `${stageLabel} — Waiting for merge`,
+        })
+      );
+    }
+  }
+
+  return el(
+    "div",
+    {
+      className: "pipeline",
+      "aria-label": "Milestone progress",
+    },
+    nodes
+  );
+}
+
+function renderItemCard(item) {
+  const number = item.number;
+  const isRemoving = state.removingNumbers.has(number);
+  const kindClass = item.kind === "issue" ? "kind-issue" : "kind-pr";
+  const kindLabel = formatKindLabel(item.kind);
+  const numberText = `#${number}`;
+
+  const numberNode = createExternalLinkOrSpan(
+    item.html_url,
+    numberText,
+    "number-badge"
+  );
+  const titleNode = createExternalLinkOrSpan(
+    item.html_url,
+    item.title || `${kindLabel} ${numberText}`,
+    "item-title-link",
+    "item-title-text"
+  );
+
+  const removeButton = el("button", {
+    type: "button",
+    className: "btn btn-remove",
+    disabled: isRemoving,
+    "aria-label": `Remove ${numberText}`,
+    textContent: isRemoving ? "Removing..." : "Remove",
+    onClick: () => handleRemoveItem(number),
+  });
+
+  const isOpen = item.state === "open";
+  const stateLabel = item.state === "closed" ? "closed" : "open";
+  const metaNodes = [
+    el(
+      "span",
+      {
+        className: `meta-pill state-pill ${isOpen ? "state-open" : "state-closed"}`,
+        title: `GitHub state: ${stateLabel}`,
+      },
+      [
+        el("span", { className: "state-dot", "aria-hidden": "true" }),
+        el("span", { textContent: stateLabel }),
+      ]
+    ),
+  ];
+
+  if (item.base_ref) {
+    metaNodes.push(
+      el("span", {
+        className: "meta-pill branch-pill",
+        title: `Target base branch: ${item.base_ref}`,
+        textContent: `base:${item.base_ref}`,
+      })
+    );
+  }
+
+  if (item.merge_commit_sha) {
+    const fullSha = String(item.merge_commit_sha);
+    const shortSha = fullSha.slice(0, 7);
+    if (HEX_SHA_RE.test(fullSha)) {
+      metaNodes.push(
+        el("a", {
+          className: "meta-pill sha-pill",
+          href: `https://github.com/NixOS/nixpkgs/commit/${encodeURIComponent(fullSha)}`,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          title: `Merge commit ${fullSha}`,
+          textContent: shortSha,
+        })
+      );
+    } else {
+      metaNodes.push(
+        el("span", {
+          className: "meta-pill sha-pill",
+          title: `Merge commit ${fullSha}`,
+          textContent: shortSha,
+        })
+      );
+    }
+  }
+
+  if (item.kind === "pr") {
+    const trackerHref = `https://nixpk.gs/pr-tracker.html?pr=${encodeURIComponent(String(number))}`;
+    metaNodes.push(
+      el(
+        "a",
+        {
+          className: "tracker-link",
+          href: trackerHref,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          title: `Open PR #${number} on nixpk.gs PR tracker`,
+        },
+        [
+          el("span", { textContent: "nixpk.gs tracker" }),
+          el("span", { "aria-hidden": "true", textContent: "↗" }),
+        ]
+      )
+    );
+  }
+
+  return el("article", { className: "item-card" }, [
+    el("div", { className: "item-top" }, [
+      el("div", { className: "item-heading" }, [
+        numberNode,
+        el("span", { className: `kind-pill ${kindClass}`, textContent: kindLabel }),
+        titleNode,
+      ]),
+      removeButton,
+    ]),
+    el("div", { className: "item-meta" }, metaNodes),
+    renderMilestonePipeline(item),
+  ]);
+}
+
+function renderEmptyItemsState({ activeCount, completedCount, totalCount }) {
+  if (!state.hasLoadedOnce && state.loadError) {
+    return el("div", { className: "empty-state" }, [
+      el("p", {
+        className: "empty-title",
+        textContent: "Could not load watched items",
+      }),
+      el("p", {
+        className: "empty-body",
+        textContent: state.loadError,
+      }),
+    ]);
+  }
+
+  if (state.searchQuery.trim()) {
+    return el("div", { className: "empty-state" }, [
+      el("p", {
+        className: "empty-title",
+        textContent: "No matching items",
+      }),
+      el("p", {
+        className: "empty-body",
+        textContent:
+          "No watched items in this tab match your filter. Clear the filter or select another tab.",
+      }),
+    ]);
+  }
+
+  if (totalCount === 0) {
+    return el("div", { className: "empty-state" }, [
+      el("p", {
+        className: "empty-title",
+        textContent: "No watched items yet",
+      }),
+      el("p", {
+        className: "empty-body",
+        textContent:
+          "Submit a NixOS/nixpkgs pull request or issue above to track its milestones.",
+      }),
+    ]);
+  }
+
+  if (state.statusFilter === "active" && activeCount === 0 && completedCount > 0) {
+    return el("div", { className: "empty-state" }, [
+      el("p", {
+        className: "empty-title",
+        textContent: "No active items",
+      }),
+      el("p", {
+        className: "empty-body",
+        textContent:
+          "All watched items reached their final milestone. Select Completed to view finished items.",
+      }),
+    ]);
+  }
+
+  return el("div", { className: "empty-state" }, [
+    el("p", {
+      className: "empty-title",
+      textContent: "No completed items",
+    }),
+    el("p", {
+      className: "empty-body",
+      textContent:
+        "Active items move here after they close, merge to a release branch, or reach nixos-unstable.",
+    }),
+  ]);
+}
+
+function renderItemsSection() {
+  let activeCount = 0;
+  let completedCount = 0;
+
+  for (const item of state.items) {
+    if (item.tracking_status === "completed") {
+      completedCount += 1;
+    } else {
+      activeCount += 1;
+    }
+  }
+  const totalCount = state.items.length;
+
+  dom.countActive.textContent = String(activeCount);
+  dom.countCompleted.textContent = String(completedCount);
+  dom.countAll.textContent = String(totalCount);
+
+  for (const tab of dom.tabs) {
+    const isSelected = tab.dataset.status === state.statusFilter;
+    tab.classList.toggle("is-active", isSelected);
+    tab.setAttribute("aria-selected", isSelected ? "true" : "false");
+  }
+
+  const visibleItems = state.items.filter((item) => {
+    if (state.statusFilter === "active" && item.tracking_status !== "active") {
+      return false;
+    }
+    if (
+      state.statusFilter === "completed" &&
+      item.tracking_status !== "completed"
+    ) {
+      return false;
+    }
+    return itemMatchesSearch(item, state.searchQuery);
+  });
+
+  if (visibleItems.length === 0) {
+    dom.itemsContainer.replaceChildren(
+      renderEmptyItemsState({ activeCount, completedCount, totalCount })
+    );
+    return;
+  }
+
+  const cards = visibleItems.map((item) => renderItemCard(item));
+  dom.itemsContainer.replaceChildren(...cards);
+}
+
+function renderEventRow(entry) {
+  const numberText = `#${entry.item_number}`;
+  const kindLabel = formatKindLabel(entry.item_kind);
+  const kindClass = entry.item_kind === "issue" ? "kind-issue" : "kind-pr";
+
+  const milestoneCode = String(entry.milestone || "");
+  const milestoneInfo = MILESTONE_META[milestoneCode] || {
+    label: milestoneCode || "unknown",
+    detail: milestoneCode || "Milestone event",
+  };
+
+  const deliveryCode = String(entry.delivery_status || "");
+  const deliveryInfo = DELIVERY_META[deliveryCode] || {
+    label: deliveryCode || "unknown",
+    detail: deliveryCode || "Delivery status",
+  };
+
+  let deliveryTitle = deliveryInfo.detail;
+  if (deliveryCode === "delivered" && entry.delivered_at) {
+    deliveryTitle = `${deliveryInfo.detail} • Sent ${formatUtcTimestamp(entry.delivered_at)}`;
+  }
+
+  const deliveryBadges = [
+    el("span", {
+      className: `delivery-badge dl-${deliveryCode}`,
+      title: deliveryTitle,
+      dataset: { deliveryStatus: deliveryCode },
+      textContent: deliveryInfo.label,
+    }),
+  ];
+
+  const hasError =
+    typeof entry.last_error === "string" && entry.last_error.trim().length > 0;
+  if (hasError) {
+    deliveryBadges.push(
+      el("span", {
+        className: "error-badge",
+        title: entry.last_error,
+        textContent: "! Delivery error",
+      })
+    );
+  }
+
+  return el("tr", null, [
+    el("td", { className: "event-time" }, [
+      el("time", {
+        datetime: entry.reached_at || "",
+        title: formatUtcTimestamp(entry.reached_at),
+        textContent: formatDisplayTimestamp(entry.reached_at),
+      }),
+    ]),
+    el("td", null, [
+      el("div", { className: "event-item-cell" }, [
+        el("div", { className: "event-item-top" }, [
+          createExternalLinkOrSpan(entry.html_url, numberText, "number-badge"),
+          el("span", {
+            className: `kind-pill ${kindClass}`,
+            textContent: kindLabel,
+          }),
+        ]),
+        el("span", {
+          className: "event-item-title",
+          textContent: entry.item_title || `${kindLabel} ${numberText}`,
+        }),
+      ]),
+    ]),
+    el("td", null, [
+      el("span", {
+        className: `milestone-badge ms-${milestoneCode}`,
+        title: milestoneInfo.detail,
+        dataset: { milestone: milestoneCode },
+        textContent: milestoneInfo.label,
+      }),
+    ]),
+    el("td", null, [
+      el("div", { className: "delivery-cell-wrap" }, [
+        el("div", { className: "delivery-badges-row" }, deliveryBadges),
+        hasError
+          ? el("div", {
+              className: "event-error-detail",
+              textContent: entry.last_error,
+            })
+          : null,
+      ]),
+    ]),
+  ]);
+}
+
+function renderEventsSection() {
+  const sortedEvents = [...state.events].sort((a, b) => {
+    const timeA = Date.parse(a.reached_at || "") || 0;
+    const timeB = Date.parse(b.reached_at || "") || 0;
+    if (timeB !== timeA) {
+      return timeB - timeA;
+    }
+    return (b.id || 0) - (a.id || 0);
+  });
+
+  const count = sortedEvents.length;
+  dom.eventsCount.textContent = `${count} ${pluralize(count, "event")}`;
+
+  if (count === 0) {
+    const emptyTitle =
+      !state.hasLoadedOnce && state.loadError
+        ? "Could not load milestone events"
+        : "No milestone events yet";
+    const emptyBody =
+      !state.hasLoadedOnce && state.loadError
+        ? state.loadError
+        : "Milestone transitions and webhook delivery records appear here as watched items progress.";
+
+    dom.eventsContainer.replaceChildren(
+      el("div", { className: "empty-state" }, [
+        el("p", { className: "empty-title", textContent: emptyTitle }),
+        el("p", { className: "empty-body", textContent: emptyBody }),
+      ])
+    );
+    return;
+  }
+
+  const thead = el("thead", null, [
+    el("tr", null, [
+      el("th", { scope: "col", textContent: "Timestamp" }),
+      el("th", { scope: "col", textContent: "Item" }),
+      el("th", { scope: "col", textContent: "Milestone" }),
+      el("th", { scope: "col", textContent: "Delivery" }),
+    ]),
+  ]);
+
+  const tbody = el(
+    "tbody",
+    null,
+    sortedEvents.map((entry) => renderEventRow(entry))
+  );
+
+  const table = el("table", { className: "events-table" }, [thead, tbody]);
+  dom.eventsContainer.replaceChildren(table);
+}
+
+async function handleIngestSubmit(event) {
+  event.preventDefault();
+  if (state.isSubmitting) {
+    return;
+  }
+
+  const rawValue = dom.ingestInput.value.trim();
+  if (!rawValue) {
+    showBanner(
+      dom.ingestFeedback,
+      dom.ingestFeedbackText,
+      "error",
+      "Enter a pull request number, issue number, or NixOS/nixpkgs URL."
+    );
+    dom.ingestInput.focus();
+    return;
+  }
+
+  state.isSubmitting = true;
+  dom.ingestSubmit.disabled = true;
+  dom.ingestSubmit.textContent = "Adding...";
+
+  try {
+    const { status, data } = await requestJson("/api/v1/items", {
+      method: "POST",
+      body: JSON.stringify({ input: rawValue }),
+    });
+
+    const kindLabel = formatKindLabel(data.kind);
+    const completedNote =
+      data.tracking_status === "completed" ? " (completed)" : "";
+
+    if (status === 201) {
+      showBanner(
+        dom.ingestFeedback,
+        dom.ingestFeedbackText,
+        "success",
+        `Added ${kindLabel} #${data.number}: ${data.title}${completedNote}`
+      );
+    } else {
+      showBanner(
+        dom.ingestFeedback,
+        dom.ingestFeedbackText,
+        "info",
+        `Already watched: ${kindLabel} #${data.number} (${data.title})${completedNote}.`
+      );
+    }
+
+    dom.ingestInput.value = "";
+    await refreshDashboard({ silent: true });
+  } catch (err) {
+    showBanner(
+      dom.ingestFeedback,
+      dom.ingestFeedbackText,
+      "error",
+      err.message || "Could not add item."
+    );
+  } finally {
+    state.isSubmitting = false;
+    dom.ingestSubmit.disabled = false;
+    dom.ingestSubmit.textContent = "Watch";
+  }
+}
+
+async function handleRemoveItem(number) {
+  if (state.removingNumbers.has(number)) {
+    return;
+  }
+
+  state.removingNumbers.add(number);
+  renderItemsSection();
+
+  try {
+    await requestJson(`/api/v1/items/${encodeURIComponent(String(number))}`, {
+      method: "DELETE",
+    });
+
+    state.items = state.items.filter((item) => item.number !== number);
+    state.removingNumbers.delete(number);
+    renderItemsSection();
+
+    showBanner(
+      dom.statusBanner,
+      dom.statusBannerText,
+      "info",
+      `Removed #${number} from watched items.`
+    );
+
+    await refreshDashboard({ silent: true });
+  } catch (err) {
+    state.removingNumbers.delete(number);
+    renderItemsSection();
+    showBanner(
+      dom.statusBanner,
+      dom.statusBannerText,
+      "error",
+      `Could not remove #${number}: ${err.message || "Request failed."}`
+    );
+  }
+}
+
+async function handleManualPoll() {
+  if (state.isPolling) {
+    return;
+  }
+
+  state.isPolling = true;
+  dom.pollBtn.disabled = true;
+  dom.pollBtn.classList.add("is-polling");
+  dom.pollBtn.setAttribute("aria-busy", "true");
+  dom.pollBtnLabel.textContent = "Polling...";
+
+  try {
+    const { data } = await requestJson("/api/v1/poll", {
+      method: "POST",
+    });
+
+    const checked = Number(data?.items_checked ?? 0);
+    const recorded = Number(data?.milestones_recorded ?? 0);
+    const sent = Number(data?.notifications_sent ?? 0);
+    const retried = Number(data?.notifications_retried ?? 0);
+
+    let summary =
+      `Poll complete. Checked ${checked} ${pluralize(checked, "item")}, ` +
+      `recorded ${recorded} ${pluralize(recorded, "milestone")}, ` +
+      `and sent ${sent} ${pluralize(sent, "notification")}.`;
+
+    if (retried > 0) {
+      summary += ` Retried ${retried} pending ${pluralize(retried, "notification")}.`;
+    }
+
+    showBanner(dom.statusBanner, dom.statusBannerText, "success", summary);
+    await refreshDashboard({ silent: true });
+  } catch (err) {
+    showBanner(
+      dom.statusBanner,
+      dom.statusBannerText,
+      "error",
+      `Poll failed: ${err.message || "Request failed."}`
+    );
+    await refreshHealth();
+  } finally {
+    state.isPolling = false;
+    dom.pollBtn.disabled = false;
+    dom.pollBtn.classList.remove("is-polling");
+    dom.pollBtn.removeAttribute("aria-busy");
+    dom.pollBtnLabel.textContent = "Poll Now";
+  }
+}
+
+function setStatusFilter(nextStatus) {
+  if (!["active", "completed", "all"].includes(nextStatus)) {
+    return;
+  }
+  state.statusFilter = nextStatus;
+  renderItemsSection();
+}
+
+function attachEventListeners() {
+  dom.ingestForm.addEventListener("submit", handleIngestSubmit);
+  dom.pollBtn.addEventListener("click", handleManualPoll);
+
+  dom.statusBannerClose.addEventListener("click", () => {
+    hideBanner(dom.statusBanner);
+  });
+
+  dom.ingestFeedbackClose.addEventListener("click", () => {
+    hideBanner(dom.ingestFeedback);
+  });
+
+  dom.tabs.forEach((tab, index) => {
+    tab.addEventListener("click", () => {
+      setStatusFilter(tab.dataset.status);
+    });
+
+    tab.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") {
+        return;
+      }
+      event.preventDefault();
+      const offset = event.key === "ArrowRight" ? 1 : -1;
+      const nextIndex = (index + offset + dom.tabs.length) % dom.tabs.length;
+      const nextTab = dom.tabs[nextIndex];
+      nextTab.focus();
+      setStatusFilter(nextTab.dataset.status);
+    });
+  });
+
+  dom.searchInput.addEventListener("input", () => {
+    state.searchQuery = dom.searchInput.value;
+    dom.searchClear.hidden = state.searchQuery.length === 0;
+    renderItemsSection();
+  });
+
+  dom.searchClear.addEventListener("click", () => {
+    state.searchQuery = "";
+    dom.searchInput.value = "";
+    dom.searchClear.hidden = true;
+    renderItemsSection();
+    dom.searchInput.focus();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      refreshDashboard({ silent: true });
+    }
+  });
+
+  window.setInterval(() => {
+    if (document.visibilityState === "visible") {
+      refreshDashboard({ silent: true });
+    }
+  }, AUTO_REFRESH_INTERVAL_MS);
+}
+
+function init() {
+  attachEventListeners();
+  refreshDashboard({ silent: false });
+}
+
+init();
