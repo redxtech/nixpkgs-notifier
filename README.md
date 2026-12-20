@@ -312,4 +312,4 @@ nix develop --command cargo test
 nix build
 ```
 
-Run `scripts/live-github-test.sh` to execute an end-to-end live GitHub and Discord webhook smoke test against a local daemon.
+Run `scripts/live-github-test.sh` to execute an end-to-end live GitHub and Discord webhook smoke test against a local daemon. Pass `--host 0.0.0.0` or a Tailscale IP with `--pause` to inspect the live web dashboard from another machine.

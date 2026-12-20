@@ -6,8 +6,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+DEFAULT_HOST="127.0.0.1"
 DEFAULT_PORT="18787"
+HOST="${DEFAULT_HOST}"
 PORT="${DEFAULT_PORT}"
+LISTEN_ADDR=""
+API_URL=""
 VISIBILITY_FLAG="--private"
 REPO_NAME=""
 BIN_OVERRIDE=""
@@ -46,6 +50,7 @@ Options:
                          Default: nixpkgs-notifier-test-<YYYYMMDD-HHMMSS>
   --public               Create a public test repository.
                          Default: create a private test repository.
+  --host <HOST>          Set the local daemon bind host or IP. Default: 127.0.0.1.
   --port <PORT>          Set the local daemon TCP port. Default: 18787.
   --bin <PATH>           Use this nixpkgs-notifier binary.
                          Default: ./result/bin/nixpkgs-notifier (runs nix build
@@ -53,7 +58,7 @@ Options:
   --keep-repo            Keep the GitHub test repository when the test ends.
   --delete-repo          Delete the GitHub test repository when the test ends.
   --pause                Wait for Enter before shutdown so you can inspect the
-                         web dashboard at http://127.0.0.1:<PORT>/.
+                         web dashboard in a browser.
   -h, --help             Show this help text and exit.
 
 Environment:
@@ -186,6 +191,15 @@ parse_args() {
         VISIBILITY_FLAG="--public"
         shift
         ;;
+      --host)
+        [[ $# -ge 2 ]] || die "Option --host requires a host or IP address."
+        HOST="$2"
+        shift 2
+        ;;
+      --host=*)
+        HOST="${1#*=}"
+        shift
+        ;;
       --port)
         [[ $# -ge 2 ]] || die "Option --port requires a TCP port number."
         PORT="$2"
@@ -236,6 +250,34 @@ parse_args() {
     die "Port '${PORT}' is invalid. Specify an integer from 1 to 65535."
   fi
 
+  HOST="$(trim_whitespace "${HOST}")"
+  [[ -n "${HOST}" ]] || die "Host must not be empty."
+  if [[ "${HOST}" =~ [[:space:]/] ]]; then
+    die "Host '${HOST}' contains unsupported characters. Pass a hostname or IP without a scheme or path."
+  fi
+
+  local bind_host="${HOST}"
+  if [[ "${bind_host}" == \[*\] ]]; then
+    :
+  elif [[ "${bind_host}" == *:*:* ]]; then
+    bind_host="[${bind_host}]"
+  elif [[ "${bind_host}" == *:* ]]; then
+    die "Pass only the host or IP to --host, and set the port with --port."
+  fi
+
+  local client_host="${bind_host}"
+  case "${bind_host}" in
+    0.0.0.0)
+      client_host="127.0.0.1"
+      ;;
+    "[::]")
+      client_host="[::1]"
+      ;;
+  esac
+
+  LISTEN_ADDR="${bind_host}:${PORT}"
+  API_URL="http://${client_host}:${PORT}"
+
   if [[ -z "${REPO_NAME}" ]]; then
     REPO_NAME="nixpkgs-notifier-test-$(date +%Y%m%d-%H%M%S)"
   fi
@@ -275,8 +317,8 @@ check_prerequisites() {
   log_info "Authenticated GitHub user: ${GH_USER}"
   log_info "Target test repository: ${FULL_REPO} (${VISIBILITY_FLAG#--})"
 
-  if curl -sf --max-time 1 "http://127.0.0.1:${PORT}/api/v1/health" >/dev/null 2>&1; then
-    die "A service already listens on 127.0.0.1:${PORT}. Choose another port with --port."
+  if curl -sf --max-time 1 "${API_URL}/api/v1/health" >/dev/null 2>&1; then
+    die "A service already responds at ${API_URL}. Choose another address with --host or --port."
   fi
 }
 
@@ -517,7 +559,6 @@ main() {
   CONFIG_FILE="${WORK_DIR}/config.toml"
   DB_FILE="${WORK_DIR}/state.db"
   DAEMON_LOG="${WORK_DIR}/daemon.log"
-  API_URL="http://127.0.0.1:${PORT}"
 
   # ---------------------------------------------------------------------------
   # Step 1: Create and seed the temporary GitHub test repository
@@ -566,7 +607,7 @@ EOF
   # ---------------------------------------------------------------------------
   # Step 2: Start the local nixpkgs-notifier daemon
   # ---------------------------------------------------------------------------
-  log_step "Step 2/5: Starting nixpkgs-notifier daemon on ${API_URL}"
+  log_step "Step 2/5: Starting nixpkgs-notifier daemon on ${LISTEN_ADDR}"
   local gh_token
   gh_token="$(gh auth token)"
   gh_token="$(trim_whitespace "${gh_token}")"
@@ -574,7 +615,7 @@ EOF
 
   install -m 0600 /dev/null "${CONFIG_FILE}"
   cat >"${CONFIG_FILE}" <<EOF
-listen = "127.0.0.1:${PORT}"
+listen = "$(toml_escape "${LISTEN_ADDR}")"
 db_path = "$(toml_escape "${DB_FILE}")"
 poll_interval_secs = 300
 discord_webhook_url = "$(toml_escape "${WEBHOOK_URL}")"
@@ -603,7 +644,7 @@ EOF
   done
   [[ "${ready}" -eq 1 ]] || die "Daemon did not respond at ${API_URL}/api/v1/health within 10 seconds."
 
-  log_info "Daemon PID ${DAEMON_PID} is healthy."
+  log_info "Daemon PID ${DAEMON_PID} is healthy (listening on ${LISTEN_ADDR})."
   log_info "Web dashboard URL: ${API_URL}/"
 
   # ---------------------------------------------------------------------------
@@ -733,7 +774,7 @@ EOF
   printf 'Check your Discord channel for the 5 embeds from %s.\n' "${FULL_REPO}"
 
   if [[ "${PAUSE_BEFORE_EXIT}" -eq 1 ]]; then
-    printf '\nWeb dashboard is live at: %s/\n' "${API_URL}"
+    printf '\nWeb dashboard is live at %s/ (listening on %s)\n' "${API_URL}" "${LISTEN_ADDR}"
     if [[ -t 0 ]]; then
       read -r -p "Press Enter to stop the daemon and continue cleanup..." _
     else
