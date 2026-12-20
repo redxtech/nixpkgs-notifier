@@ -180,9 +180,36 @@
                   enable = true;
                   listenAddress = "127.0.0.1:9123";
                   pollInterval = 180;
-                  discordWebhookUrlFile = "/run/user/1000/secrets/discord-webhook";
-                  githubTokenFile = "/run/user/1000/secrets/github-token";
-                  watch = [ 351234 "#351235" ];
+                  discordWebhookUrl = "https://discord.com/api/webhooks/123456/example";
+                  githubToken = "ghp_example";
+                  defaultRepo = "NixOS/nixpkgs";
+                  branches = [
+                    "nixpkgs-unstable"
+                    "nixos-unstable"
+                  ];
+                  baseBranches = [
+                    "master"
+                    "staging"
+                    "staging-next"
+                  ];
+                  events = [
+                    "branch:nixos-unstable"
+                    "pr_closed"
+                    "issue_closed"
+                  ];
+                  repos."nix-community/home-manager" = {
+                    branches = [ "release-25.05" ];
+                    baseBranches = [ "master" ];
+                    events = [
+                      "pr_merged"
+                      "pr_branch"
+                    ];
+                  };
+                  watch = [
+                    351234
+                    "#351235"
+                    "nix-community/home-manager#5432"
+                  ];
                 };
               }
             ];
@@ -207,12 +234,30 @@
           };
           hmRejectsStoreSecret = !(lib.all (a: a.assertion) hmStoreRejectEval.config.assertions);
 
+          hmBadRepoEval = lib.evalModules {
+            modules = [
+              hmStubModule
+              hmModule
+              {
+                _module.args = { inherit pkgs; };
+                services.nixpkgs-notifier = {
+                  enable = true;
+                  discordWebhookUrlFile = "/run/user/1000/secrets/discord-webhook";
+                  defaultRepo = "invalid-repo";
+                };
+              }
+            ];
+          };
+          hmRejectsBadRepo = !(lib.all (a: a.assertion) hmBadRepoEval.config.assertions);
+
           hmCheck =
             assert hmAssertionsOk;
             assert hmUnitExists;
             assert hmEnvOk;
             assert hmRejectsStoreSecret;
+            assert hmRejectsBadRepo;
             pkgs.runCommand "hm-module-eval-check" { } ''
+              grep -q -- '--config' ${hmEval.config.systemd.user.services.nixpkgs-notifier.Service.ExecStart}
               echo "${hmEval.config.systemd.user.services.nixpkgs-notifier.Service.ExecStart}" > "$out"
             '';
 
@@ -231,7 +276,35 @@
                       pollInterval = 180;
                       discordWebhookUrlFile = "/run/secrets/discord-webhook";
                       githubTokenFile = "/run/secrets/github-token";
-                      watch = [ 351234 "https://github.com/NixOS/nixpkgs/pull/351236" ];
+                      defaultRepo = "NixOS/nixpkgs";
+                      branches = [
+                        "nixpkgs-unstable"
+                        "nixos-unstable"
+                      ];
+                      baseBranches = [
+                        "master"
+                        "staging"
+                        "staging-next"
+                      ];
+                      events = [
+                        "pr_merged"
+                        "branch:nixos-unstable"
+                        "pr_closed"
+                        "issue_closed"
+                      ];
+                      repos."nix-community/home-manager" = {
+                        branches = [ "release-25.05" ];
+                        baseBranches = [ "master" ];
+                        events = [
+                          "pr_merged"
+                          "pr_branch"
+                        ];
+                      };
+                      watch = [
+                        351234
+                        "nix-community/home-manager#5432"
+                        "https://github.com/NixOS/nixpkgs/pull/351236"
+                      ];
                     };
                   }
                 ];
@@ -241,11 +314,13 @@
             {
               docker-image = self.packages.${system}.dockerImage;
               nixos-module-eval =
+                assert lib.all (a: a.assertion) nixosEval.config.assertions;
                 assert svc.serviceConfig.DynamicUser == true;
                 assert svc.serviceConfig.StateDirectory == "nixpkgs-notifier";
                 assert nixosEval.config.environment.variables.NIXPKGS_NOTIFIER_API_URL == "http://127.0.0.1:9123";
+                assert lib.hasInfix "--config" svc.script;
                 pkgs.runCommand "nixos-module-eval-check" { } ''
-                  echo "${svc.script}" > "$out"
+                  printf '%s\n' ${lib.escapeShellArg svc.script} > "$out"
                 '';
             }
           );

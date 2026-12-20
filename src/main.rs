@@ -1,4 +1,6 @@
+use std::future::Future;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,6 +9,7 @@ use anyhow::Context;
 use clap::Parser;
 use nixpkgs_notifier::api;
 use nixpkgs_notifier::cli::{self, Cli, Commands, ServeArgs};
+use nixpkgs_notifier::config::{self, AppConfig};
 use nixpkgs_notifier::db::Database;
 use nixpkgs_notifier::github::{self, GitHubClient};
 use nixpkgs_notifier::notifier::DiscordWebhookNotifier;
@@ -15,6 +18,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
+const GITHUB_API_URL_ENV: &str = "NIXPKGS_NOTIFIER_GITHUB_API_URL";
 const GITHUB_API_BASE_ENV: &str = "NIXPKGS_NOTIFIER_GITHUB_API_BASE";
 
 #[tokio::main]
@@ -28,15 +32,25 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
-    match cli.command {
-        Commands::Serve(args) => run_serve(args).await,
-        Commands::Add { .. }
+    let Cli {
+        api_url,
+        config,
+        command,
+    } = cli;
+
+    match command {
+        Commands::Serve(serve_args) => run_serve(serve_args, config).await,
+        client_cmd @ (Commands::Add { .. }
         | Commands::List { .. }
         | Commands::Remove { .. }
         | Commands::Events { .. }
-        | Commands::Poll => {
+        | Commands::Poll) => {
+            let resolved_api_url =
+                config::resolve_client_api_url_with_env(api_url, config.as_deref(), |key| {
+                    std::env::var(key).ok()
+                })?;
             let mut stdout = std::io::stdout();
-            cli::run_client_command(&cli.api_url, &cli.command, &mut stdout).await?;
+            cli::run_client_command(&resolved_api_url, &client_cmd, &mut stdout).await?;
             stdout.flush().context("failed to flush stdout")?;
             Ok(())
         }
@@ -48,55 +62,70 @@ fn init_tracing() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
-fn resolve_github_api_base_from(raw: Option<&str>) -> String {
-    raw.map(str::trim)
-        .filter(|val| !val.is_empty())
-        .unwrap_or(github::DEFAULT_GITHUB_REPO_API_BASE)
-        .to_string()
-}
-
-fn resolve_github_api_base() -> anyhow::Result<String> {
-    match std::env::var(GITHUB_API_BASE_ENV) {
-        Ok(val) => Ok(resolve_github_api_base_from(Some(&val))),
-        Err(std::env::VarError::NotPresent) => Ok(resolve_github_api_base_from(None)),
+fn read_optional_env(name: &str) -> anyhow::Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(val) => Ok(Some(val)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => {
-            anyhow::bail!("{GITHUB_API_BASE_ENV} contains invalid UTF-8")
+            anyhow::bail!("{name} contains invalid UTF-8")
         }
     }
 }
 
-async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
-    init_tracing();
-    let signals = ShutdownSignals::install()?;
-    let (poller, listener) = prepare_daemon(&args).await?;
-    serve_daemon(poller, listener, &args, signals.wait()).await
+fn resolve_github_api_root_from(api_url: Option<&str>, api_base: Option<&str>) -> String {
+    api_url
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+        .or_else(|| api_base.map(str::trim).filter(|val| !val.is_empty()))
+        .unwrap_or(github::DEFAULT_GITHUB_API_ROOT)
+        .to_string()
 }
 
-async fn prepare_daemon(args: &ServeArgs) -> anyhow::Result<(Arc<Poller>, TcpListener)> {
-    let db = Database::open(&args.db_path).with_context(|| {
+fn resolve_github_api_root() -> anyhow::Result<String> {
+    let api_url = read_optional_env(GITHUB_API_URL_ENV)?;
+    let api_base = read_optional_env(GITHUB_API_BASE_ENV)?;
+    Ok(resolve_github_api_root_from(
+        api_url.as_deref(),
+        api_base.as_deref(),
+    ))
+}
+
+async fn run_serve(serve_args: ServeArgs, global_config: Option<PathBuf>) -> anyhow::Result<()> {
+    init_tracing();
+    let app_config = Arc::new(AppConfig::resolve(serve_args.to_overrides(global_config))?);
+    let signals = ShutdownSignals::install()?;
+    let (poller, listener) = prepare_daemon(Arc::clone(&app_config)).await?;
+    serve_daemon(poller, listener, &app_config, signals.wait()).await
+}
+
+async fn prepare_daemon(app_config: Arc<AppConfig>) -> anyhow::Result<(Arc<Poller>, TcpListener)> {
+    let db = Database::open(&app_config.db_path).with_context(|| {
         format!(
             "failed to open SQLite database at '{}'",
-            args.db_path.display()
+            app_config.db_path.display()
         )
     })?;
 
-    let github_base_url = resolve_github_api_base()?;
-    let github_client =
-        GitHubClient::from_token_file(github_base_url, args.github_token_file.as_deref())
-            .context("failed to initialize GitHub client")?;
+    let github_api_root = resolve_github_api_root()?;
+    let github_token = app_config
+        .load_github_token()
+        .context("failed to load GitHub token")?;
+    let github_client = GitHubClient::new(github_api_root, github_token)
+        .context("failed to initialize GitHub client")?;
 
-    let discord_notifier =
-        DiscordWebhookNotifier::from_webhook_file(&args.discord_webhook_url_file)?;
+    let webhook_url = app_config.load_discord_webhook_url()?;
+    let discord_notifier = DiscordWebhookNotifier::new(webhook_url)?;
 
     let poller = Arc::new(Poller::new(
         db,
         Arc::new(github_client),
         Arc::new(discord_notifier),
+        Arc::clone(&app_config),
     ));
 
-    let listener = TcpListener::bind(&args.listen)
+    let listener = TcpListener::bind(&app_config.listen)
         .await
-        .with_context(|| format!("failed to bind HTTP listener on '{}'", args.listen))?;
+        .with_context(|| format!("failed to bind HTTP listener on '{}'", app_config.listen))?;
 
     Ok((poller, listener))
 }
@@ -104,7 +133,7 @@ async fn prepare_daemon(args: &ServeArgs) -> anyhow::Result<(Arc<Poller>, TcpLis
 async fn serve_daemon<F>(
     poller: Arc<Poller>,
     listener: TcpListener,
-    args: &ServeArgs,
+    app_config: &AppConfig,
     shutdown_signal: F,
 ) -> anyhow::Result<()>
 where
@@ -113,20 +142,22 @@ where
     let local_addr = listener
         .local_addr()
         .context("failed to read local address from bound HTTP listener")?;
-    let poll_interval = Duration::from_secs(args.poll_interval_secs.max(1));
+    let poll_interval = Duration::from_secs(app_config.poll_interval_secs.max(1));
 
     tracing::info!(
         listen = %local_addr,
-        db_path = %args.db_path.display(),
+        db_path = %app_config.db_path.display(),
+        default_repo = %app_config.default_repo,
+        configured_repos = app_config.repos.len(),
         poll_interval_secs = poll_interval.as_secs(),
         "starting nixpkgs-notifier daemon"
     );
 
     let mut shutdown_signal = Box::pin(shutdown_signal);
 
-    if !args.watch.is_empty() {
+    if !app_config.watch.is_empty() {
         tokio::select! {
-            _ = api::seed_configured_items(poller.as_ref(), &args.watch) => {}
+            _ = api::seed_configured_items(poller.as_ref(), &app_config.watch) => {}
             () = &mut shutdown_signal => {
                 tracing::info!("shutdown signal received during startup seeding; stopping");
                 return Ok(());
@@ -212,27 +243,30 @@ impl ShutdownSignals {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nixpkgs_notifier::domain::ItemStatusFilter;
+    use nixpkgs_notifier::domain::{ItemStatusFilter, PublicConfigResponse};
     use tempfile::tempdir;
     use tokio::sync::oneshot;
 
     #[test]
-    fn resolves_github_api_base_default_and_override() {
+    fn resolves_github_api_root_default_and_env_precedence() {
         assert_eq!(
-            resolve_github_api_base_from(None),
-            github::DEFAULT_GITHUB_REPO_API_BASE
+            resolve_github_api_root_from(None, None),
+            github::DEFAULT_GITHUB_API_ROOT
         );
         assert_eq!(
-            resolve_github_api_base_from(Some("")),
-            github::DEFAULT_GITHUB_REPO_API_BASE
+            resolve_github_api_root_from(Some(""), Some("   ")),
+            github::DEFAULT_GITHUB_API_ROOT
         );
         assert_eq!(
-            resolve_github_api_base_from(Some("   ")),
-            github::DEFAULT_GITHUB_REPO_API_BASE
+            resolve_github_api_root_from(None, Some(" http://127.0.0.1:18080 ")),
+            "http://127.0.0.1:18080"
         );
         assert_eq!(
-            resolve_github_api_base_from(Some(" http://127.0.0.1:18080/repos/NixOS/nixpkgs ")),
-            "http://127.0.0.1:18080/repos/NixOS/nixpkgs"
+            resolve_github_api_root_from(
+                Some(" http://127.0.0.1:19090 "),
+                Some("http://127.0.0.1:18080")
+            ),
+            "http://127.0.0.1:19090"
         );
     }
 
@@ -242,19 +276,19 @@ mod tests {
         let occupied_addr = occupied.local_addr().unwrap();
 
         let dir = tempdir().unwrap();
-        let webhook_file = dir.path().join("discord-webhook");
-        std::fs::write(&webhook_file, "http://127.0.0.1:9/api/webhooks/1/test\n").unwrap();
 
         let args = ServeArgs {
-            listen: occupied_addr.to_string(),
-            db_path: dir.path().join("state.db"),
-            poll_interval_secs: 60,
-            discord_webhook_url_file: webhook_file,
-            github_token_file: None,
+            listen: Some(occupied_addr.to_string()),
+            db_path: Some(dir.path().join("state.db")),
+            poll_interval_secs: Some(60),
+            discord_webhook_url: Some("http://127.0.0.1:9/api/webhooks/1/test".to_string()),
             watch: vec!["351234".to_string()],
+            ..Default::default()
         };
+        let app_config =
+            Arc::new(AppConfig::resolve_with_env(args.to_overrides(None), |_| None).unwrap());
 
-        let Err(err) = prepare_daemon(&args).await else {
+        let Err(err) = prepare_daemon(app_config).await else {
             panic!("expected prepare_daemon to fail when listen port is already bound");
         };
         let msg = format!("{err:#}");
@@ -265,28 +299,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn serve_daemon_serves_http_and_shuts_down_gracefully() {
+    async fn serve_daemon_exposes_toml_config_and_serves_client_via_config_file() {
         let dir = tempdir().unwrap();
-        let webhook_file = dir.path().join("discord-webhook");
-        std::fs::write(&webhook_file, "http://127.0.0.1:9/api/webhooks/1/test\n").unwrap();
 
-        let args = ServeArgs {
-            listen: "127.0.0.1:0".to_string(),
-            db_path: dir.path().join("state.db"),
-            poll_interval_secs: 0, // verifies .max(1) clamping does not panic
-            discord_webhook_url_file: webhook_file,
-            github_token_file: None,
-            watch: Vec::new(),
-        };
+        let daemon_toml = dir.path().join("daemon.toml");
+        std::fs::write(
+            &daemon_toml,
+            format!(
+                r#"
+listen = "127.0.0.1:0"
+db_path = "{}"
+poll_interval_secs = 60
+discord_webhook_url = "http://127.0.0.1:9/api/webhooks/1/test"
+default_repo = "NixOS/nixpkgs"
+events = ["pr_merged", "pr_branch"]
 
-        let (poller, listener) = prepare_daemon(&args).await.unwrap();
+[repos."nix-community/home-manager"]
+branches = ["release-25.05"]
+base_branches = ["master"]
+events = ["pr_merged"]
+"#,
+                dir.path().join("state.db").display(),
+            ),
+        )
+        .unwrap();
+
+        let args = ServeArgs::default();
+        let app_config = Arc::new(
+            AppConfig::resolve_with_env(args.to_overrides(Some(daemon_toml)), |_| None).unwrap(),
+        );
+
+        let (poller, listener) = prepare_daemon(Arc::clone(&app_config)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let api_url = format!("http://{addr}");
 
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let args_for_task = args.clone();
+        let config_for_task = Arc::clone(&app_config);
         let server_task = tokio::spawn(async move {
-            serve_daemon(poller, listener, &args_for_task, async move {
+            serve_daemon(poller, listener, &config_for_task, async move {
                 let _ = stop_rx.await;
             })
             .await
@@ -297,17 +347,41 @@ mod tests {
             .unwrap();
         assert!(health_resp.status().is_success());
 
+        let cfg_resp: PublicConfigResponse = reqwest::get(format!("{api_url}/api/v1/config"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cfg_resp.default_repo, "NixOS/nixpkgs");
+        assert_eq!(cfg_resp.default_rule.events, vec!["pr_merged", "pr_branch"]);
+        assert_eq!(
+            cfg_resp
+                .repos
+                .get("nix-community/home-manager")
+                .unwrap()
+                .branches,
+            vec!["release-25.05"]
+        );
+
+        // Verify `run(Cli { api_url: None, config: Some(...), ... })` resolves the daemon URL from TOML `listen`.
+        let client_toml = dir.path().join("client.toml");
+        std::fs::write(&client_toml, format!("listen = \"{addr}\"\n")).unwrap();
+
         run(Cli {
-            api_url: api_url.clone(),
+            api_url: None,
+            config: Some(client_toml),
             command: Commands::List {
                 status: ItemStatusFilter::Active,
+                repo: None,
             },
         })
         .await
         .unwrap();
 
         run(Cli {
-            api_url: api_url.clone(),
+            api_url: Some(api_url.clone()),
+            config: None,
             command: Commands::Poll,
         })
         .await

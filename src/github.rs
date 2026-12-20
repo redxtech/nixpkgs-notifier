@@ -8,9 +8,9 @@ use reqwest::header::{ACCEPT, ETAG, HeaderMap, HeaderValue, IF_NONE_MATCH};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::domain::ItemState;
+use crate::domain::{ItemState, validate_repo_slug};
 
-pub const DEFAULT_GITHUB_REPO_API_BASE: &str = "https://api.github.com/repos/NixOS/nixpkgs";
+pub const DEFAULT_GITHUB_API_ROOT: &str = "https://api.github.com";
 
 const USER_AGENT_VALUE: &str = "nixpkgs-notifier/0.1.0";
 const ACCEPT_VALUE: &str = "application/vnd.github+json";
@@ -59,24 +59,28 @@ pub struct GitHubPullData {
 pub trait GitHubApi: Send + Sync {
     async fn fetch_issue(
         &self,
+        repo: &str,
         number: u64,
         etag: Option<&str>,
     ) -> Result<ConditionalResponse<GitHubIssueData>, GitHubError>;
 
     async fn fetch_pull(
         &self,
+        repo: &str,
         number: u64,
         etag: Option<&str>,
     ) -> Result<ConditionalResponse<GitHubPullData>, GitHubError>;
 
     async fn fetch_branch_head(
         &self,
+        repo: &str,
         branch: &str,
         etag: Option<&str>,
     ) -> Result<ConditionalResponse<String>, GitHubError>;
 
     async fn is_commit_in_branch(
         &self,
+        repo: &str,
         branch: &str,
         commit_sha: &str,
     ) -> Result<bool, GitHubError>;
@@ -85,27 +89,22 @@ pub trait GitHubApi: Send + Sync {
 #[derive(Clone)]
 pub struct GitHubClient {
     http: reqwest::Client,
-    base_url: String,
+    api_root: String,
     token: Option<String>,
 }
 
 impl fmt::Debug for GitHubClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GitHubClient")
-            .field("base_url", &self.base_url)
+            .field("api_root", &self.api_root)
             .field("has_token", &self.token.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl GitHubClient {
-    pub fn new(base_url: impl Into<String>, token: Option<String>) -> Result<Self, GitHubError> {
-        let base_url = base_url.into().trim().trim_end_matches('/').to_string();
-        if base_url.is_empty() {
-            return Err(GitHubError::Http(
-                "GitHub API base URL must not be empty".to_string(),
-            ));
-        }
+    pub fn new(api_root: impl Into<String>, token: Option<String>) -> Result<Self, GitHubError> {
+        let api_root = normalize_api_root(&api_root.into())?;
 
         let token = match token {
             Some(raw) => {
@@ -131,13 +130,13 @@ impl GitHubClient {
 
         Ok(Self {
             http,
-            base_url,
+            api_root,
             token,
         })
     }
 
     pub fn from_token_file(
-        base_url: impl Into<String>,
+        api_root: impl Into<String>,
         token_file: Option<&Path>,
     ) -> Result<Self, GitHubError> {
         let token = match token_file {
@@ -160,7 +159,7 @@ impl GitHubClient {
             None => None,
         };
 
-        Self::new(base_url, token)
+        Self::new(api_root, token)
     }
 
     fn build_get(&self, url: &str, etag: Option<&str>) -> reqwest::RequestBuilder {
@@ -227,6 +226,108 @@ impl GitHubClient {
             GitHubError::Http(format!("failed to decode response from {url}: {err}"))
         })
     }
+}
+
+fn normalize_api_root(raw: &str) -> Result<String, GitHubError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(GitHubError::Http(
+            "GitHub API root URL must not be empty".to_string(),
+        ));
+    }
+
+    let normalized = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if scheme.is_empty() {
+            return Err(GitHubError::Http(format!(
+                "invalid GitHub API root URL '{raw}'"
+            )));
+        }
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        if authority.is_empty() {
+            return Err(GitHubError::Http(format!(
+                "invalid GitHub API root URL '{raw}'"
+            )));
+        }
+        let clean_path = strip_legacy_repo_suffix(path);
+        format!("{scheme}://{authority}{clean_path}")
+    } else {
+        let without_slashes = trimmed.trim_end_matches('/');
+        let stripped = strip_legacy_repo_suffix(without_slashes);
+        if stripped.is_empty() || stripped.ends_with(':') {
+            return Err(GitHubError::Http(format!(
+                "invalid GitHub API root URL '{raw}'"
+            )));
+        }
+        stripped.to_string()
+    };
+
+    Ok(normalized)
+}
+
+fn strip_legacy_repo_suffix(path: &str) -> &str {
+    let path = path.trim_end_matches('/');
+    if let Some((prefix, repo_slug)) = path.rsplit_once("/repos/")
+        && !repo_slug.chars().any(char::is_whitespace)
+        && validate_repo_slug(repo_slug).is_ok()
+    {
+        return prefix.trim_end_matches('/');
+    }
+    path
+}
+
+fn validate_repo(repo: &str) -> Result<String, GitHubError> {
+    validate_repo_slug(repo).map_err(|err| GitHubError::Http(err.to_string()))
+}
+
+fn validate_branch_name(raw: &str) -> Result<&str, GitHubError> {
+    let branch = raw.trim();
+    if branch.is_empty()
+        || branch.contains("..")
+        || branch
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(GitHubError::Http(format!("invalid branch name '{raw}'")));
+    }
+    Ok(branch)
+}
+
+fn validate_commit_ref(raw: &str) -> Result<&str, GitHubError> {
+    let sha = raw.trim();
+    if sha.is_empty() || sha.contains("..") {
+        return Err(GitHubError::Http(format!("invalid commit SHA '{raw}'")));
+    }
+    Ok(sha)
+}
+
+/// Percent-encode all bytes outside RFC 3986 unreserved characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
+/// Notably encodes `/` as `%2F`, `?` as `%3F`, `#` as `%23`, and `%` as `%25`.
+fn percent_encode_component(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn encode_branch_ref_segments(branch: &str) -> Result<String, GitHubError> {
+    let branch = validate_branch_name(branch)?;
+    let encoded = branch
+        .split('/')
+        .map(percent_encode_component)
+        .collect::<Vec<_>>()
+        .join("/");
+    Ok(encoded)
 }
 
 #[derive(Debug, Deserialize)]
@@ -342,10 +443,12 @@ async fn map_error_response(response: reqwest::Response) -> GitHubError {
 impl GitHubApi for GitHubClient {
     async fn fetch_issue(
         &self,
+        repo: &str,
         number: u64,
         etag: Option<&str>,
     ) -> Result<ConditionalResponse<GitHubIssueData>, GitHubError> {
-        let url = format!("{}/issues/{number}", self.base_url);
+        let repo = validate_repo(repo)?;
+        let url = format!("{}/repos/{repo}/issues/{number}", self.api_root);
         match self.get_conditional_json::<IssueWire>(&url, etag).await? {
             ConditionalResponse::NotModified => Ok(ConditionalResponse::NotModified),
             ConditionalResponse::Modified { data, etag } => Ok(ConditionalResponse::Modified {
@@ -363,10 +466,12 @@ impl GitHubApi for GitHubClient {
 
     async fn fetch_pull(
         &self,
+        repo: &str,
         number: u64,
         etag: Option<&str>,
     ) -> Result<ConditionalResponse<GitHubPullData>, GitHubError> {
-        let url = format!("{}/pulls/{number}", self.base_url);
+        let repo = validate_repo(repo)?;
+        let url = format!("{}/repos/{repo}/pulls/{number}", self.api_root);
         match self.get_conditional_json::<PullWire>(&url, etag).await? {
             ConditionalResponse::NotModified => Ok(ConditionalResponse::NotModified),
             ConditionalResponse::Modified { data, etag } => {
@@ -398,10 +503,16 @@ impl GitHubApi for GitHubClient {
 
     async fn fetch_branch_head(
         &self,
+        repo: &str,
         branch: &str,
         etag: Option<&str>,
     ) -> Result<ConditionalResponse<String>, GitHubError> {
-        let url = format!("{}/git/ref/heads/{branch}", self.base_url);
+        let repo = validate_repo(repo)?;
+        let encoded_branch = encode_branch_ref_segments(branch)?;
+        let url = format!(
+            "{}/repos/{repo}/git/ref/heads/{encoded_branch}",
+            self.api_root
+        );
         match self.get_conditional_json::<GitRefWire>(&url, etag).await? {
             ConditionalResponse::NotModified => Ok(ConditionalResponse::NotModified),
             ConditionalResponse::Modified { data, etag } => Ok(ConditionalResponse::Modified {
@@ -413,12 +524,18 @@ impl GitHubApi for GitHubClient {
 
     async fn is_commit_in_branch(
         &self,
+        repo: &str,
         branch: &str,
         commit_sha: &str,
     ) -> Result<bool, GitHubError> {
+        let repo = validate_repo(repo)?;
+        let branch = validate_branch_name(branch)?;
+        let commit_sha = validate_commit_ref(commit_sha)?;
+        let encoded_branch = percent_encode_component(branch);
+        let encoded_sha = percent_encode_component(commit_sha);
         let url = format!(
-            "{}/compare/{branch}...{commit_sha}?per_page=1&page=2",
-            self.base_url
+            "{}/repos/{repo}/compare/{encoded_branch}...{encoded_sha}?per_page=1&page=2",
+            self.api_root
         );
         let compare = self.get_json::<CompareWire>(&url).await?;
         match compare.status.as_str() {
@@ -437,7 +554,7 @@ mod tests {
     use std::io::Write;
     use std::sync::{Arc, Mutex};
 
-    use axum::extract::{Path, Query, State};
+    use axum::extract::{OriginalUri, Path, Query, State};
     use axum::http::{HeaderMap as AxumHeaderMap, StatusCode as AxumStatusCode, header};
     use axum::response::{IntoResponse, Response};
     use axum::routing::get;
@@ -448,9 +565,12 @@ mod tests {
 
     use super::*;
 
+    const NIXPKGS_REPO: &str = "NixOS/nixpkgs";
+    const HOME_MANAGER_REPO: &str = "nix-community/home-manager";
+
     #[derive(Debug, Clone)]
     struct RecordedRequest {
-        path: String,
+        raw_path: String,
         query: HashMap<String, String>,
         user_agent: Option<String>,
         accept: Option<String>,
@@ -468,7 +588,7 @@ mod tests {
     impl MockServerState {
         fn record(
             &self,
-            path: String,
+            raw_path: String,
             query: HashMap<String, String>,
             headers: &AxumHeaderMap,
         ) -> Result<(), Response> {
@@ -486,7 +606,7 @@ mod tests {
             let if_none_match = get_str("if-none-match");
 
             self.requests.lock().unwrap().push(RecordedRequest {
-                path,
+                raw_path,
                 query,
                 user_agent: user_agent.clone(),
                 accept: accept.clone(),
@@ -523,13 +643,13 @@ mod tests {
 
     async fn spawn_mock_github(state: Arc<MockServerState>) -> String {
         let app = Router::new()
-            .route("/repos/NixOS/nixpkgs/issues/{number}", get(handle_issue))
-            .route("/repos/NixOS/nixpkgs/pulls/{number}", get(handle_pull))
+            .route("/repos/{owner}/{repo}/issues/{number}", get(handle_issue))
+            .route("/repos/{owner}/{repo}/pulls/{number}", get(handle_pull))
             .route(
-                "/repos/NixOS/nixpkgs/git/ref/heads/{branch}",
+                "/repos/{owner}/{repo}/git/ref/heads/{*branch}",
                 get(handle_branch_ref),
             )
-            .route("/repos/NixOS/nixpkgs/compare/{spec}", get(handle_compare))
+            .route("/repos/{owner}/{repo}/compare/{spec}", get(handle_compare))
             .with_state(state);
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -540,28 +660,26 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        format!("http://{addr}/repos/NixOS/nixpkgs/")
+        format!("http://{addr}")
     }
 
     async fn handle_issue(
         State(state): State<Arc<MockServerState>>,
-        Path(number): Path<u64>,
+        OriginalUri(uri): OriginalUri,
+        Path((owner, repo, number)): Path<(String, String, u64)>,
         headers: AxumHeaderMap,
     ) -> Response {
-        if let Err(resp) = state.record(
-            format!("/repos/NixOS/nixpkgs/issues/{number}"),
-            HashMap::new(),
-            &headers,
-        ) {
+        if let Err(resp) = state.record(uri.path().to_string(), HashMap::new(), &headers) {
             return resp;
         }
 
+        let slug = format!("{owner}/{repo}");
         let if_none_match = headers
             .get(header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok());
 
-        match number {
-            101 => {
+        match (slug.as_str(), number) {
+            (NIXPKGS_REPO, 101) => {
                 let etag = "W/\"issue-101-etag\"";
                 if if_none_match == Some(etag) {
                     return AxumStatusCode::NOT_MODIFIED.into_response();
@@ -578,7 +696,7 @@ mod tests {
                 )
                     .into_response()
             }
-            102 => (
+            (NIXPKGS_REPO, 102) => (
                 AxumStatusCode::OK,
                 [(header::ETAG, "\"pr-as-issue-102\"")],
                 Json(json!({
@@ -592,40 +710,57 @@ mod tests {
                 })),
             )
                 .into_response(),
-            401 => (
+            (HOME_MANAGER_REPO, 501) => {
+                let etag = "\"hm-issue-501\"";
+                if if_none_match == Some(etag) {
+                    return AxumStatusCode::NOT_MODIFIED.into_response();
+                }
+                (
+                    AxumStatusCode::OK,
+                    [(header::ETAG, etag)],
+                    Json(json!({
+                        "number": 501,
+                        "title": "waybar: systemd integration broken",
+                        "html_url": "https://github.com/nix-community/home-manager/issues/501",
+                        "state": "open"
+                    })),
+                )
+                    .into_response()
+            }
+            (_, 401) => (
                 AxumStatusCode::UNAUTHORIZED,
                 Json(json!({ "message": "Bad credentials" })),
             )
                 .into_response(),
-            403 => (
+            (_, 403) => (
                 AxumStatusCode::FORBIDDEN,
                 [("x-ratelimit-remaining", "0")],
                 Json(json!({ "message": "Forbidden" })),
             )
                 .into_response(),
-            4030 => (
+            (_, 4030) => (
                 AxumStatusCode::FORBIDDEN,
                 [("x-ratelimit-remaining", "42")],
                 Json(json!({ "message": "API rate limit exceeded for 127.0.0.1." })),
             )
                 .into_response(),
-            4031 => (
+            (_, 4031) => (
                 AxumStatusCode::FORBIDDEN,
                 [("x-ratelimit-remaining", "42")],
                 Json(json!({ "message": "Resource not accessible by integration" })),
             )
                 .into_response(),
-            404 => (
+            (_, 404) => (
                 AxumStatusCode::NOT_FOUND,
                 Json(json!({ "message": "Not Found" })),
             )
                 .into_response(),
-            429 => (
+            (_, 429) => (
                 AxumStatusCode::TOO_MANY_REQUESTS,
                 Json(json!({ "message": "You have exceeded a secondary rate limit" })),
             )
                 .into_response(),
-            500 => (
+            (_, 500) => (
                 AxumStatusCode::INTERNAL_SERVER_ERROR,
                 "upstream gateway failure",
             )
@@ -640,23 +775,21 @@ mod tests {
 
     async fn handle_pull(
         State(state): State<Arc<MockServerState>>,
-        Path(number): Path<u64>,
+        OriginalUri(uri): OriginalUri,
+        Path((owner, repo, number)): Path<(String, String, u64)>,
         headers: AxumHeaderMap,
     ) -> Response {
-        if let Err(resp) = state.record(
-            format!("/repos/NixOS/nixpkgs/pulls/{number}"),
-            HashMap::new(),
-            &headers,
-        ) {
+        if let Err(resp) = state.record(uri.path().to_string(), HashMap::new(), &headers) {
             return resp;
         }
 
+        let slug = format!("{owner}/{repo}");
         let if_none_match = headers
             .get(header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok());
 
-        match number {
-            201 => (
+        match (slug.as_str(), number) {
+            (NIXPKGS_REPO, 201) => (
                 AxumStatusCode::OK,
                 Json(json!({
                     "number": 201,
@@ -670,7 +803,7 @@ mod tests {
                 })),
             )
                 .into_response(),
-            202 => (
+            (NIXPKGS_REPO, 202) => (
                 AxumStatusCode::OK,
                 Json(json!({
                     "number": 202,
@@ -684,7 +817,7 @@ mod tests {
                 })),
             )
                 .into_response(),
-            203 => {
+            (NIXPKGS_REPO, 203) => {
                 let etag = "\"pull-203-etag\"";
                 if if_none_match == Some(etag) {
                     return AxumStatusCode::NOT_MODIFIED.into_response();
@@ -704,6 +837,27 @@ mod tests {
                 )
                     .into_response()
             }
+            (HOME_MANAGER_REPO, 5432) => {
+                let etag = "\"hm-pull-5432-etag\"";
+                if if_none_match == Some(etag) {
+                    return AxumStatusCode::NOT_MODIFIED.into_response();
+                }
+                (
+                    AxumStatusCode::OK,
+                    [(header::ETAG, etag)],
+                    Json(json!({
+                        "number": 5432,
+                        "title": "neovim: add lua plugin option",
+                        "html_url": "https://github.com/nix-community/home-manager/pull/5432",
+                        "state": "closed",
+                        "merged": true,
+                        "merged_at": "2026-07-10T09:00:00Z",
+                        "base": { "ref": "release/2.0" },
+                        "merge_commit_sha": "feedfacecafebeef"
+                    })),
+                )
+                    .into_response()
+            }
             _ => (
                 AxumStatusCode::NOT_FOUND,
                 Json(json!({ "message": "Not Found" })),
@@ -714,23 +868,22 @@ mod tests {
 
     async fn handle_branch_ref(
         State(state): State<Arc<MockServerState>>,
-        Path(branch): Path<String>,
+        OriginalUri(uri): OriginalUri,
+        Path((owner, repo, branch)): Path<(String, String, String)>,
         headers: AxumHeaderMap,
     ) -> Response {
-        if let Err(resp) = state.record(
-            format!("/repos/NixOS/nixpkgs/git/ref/heads/{branch}"),
-            HashMap::new(),
-            &headers,
-        ) {
+        if let Err(resp) = state.record(uri.path().to_string(), HashMap::new(), &headers) {
             return resp;
         }
 
+        let slug = format!("{owner}/{repo}");
+        let branch = branch.trim_start_matches('/');
         let if_none_match = headers
             .get(header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok());
 
-        match branch.as_str() {
-            "nixpkgs-unstable" => {
+        match (slug.as_str(), branch) {
+            (NIXPKGS_REPO, "nixpkgs-unstable") => {
                 let etag = "\"branch-nixpkgs-unstable-v1\"";
                 if if_none_match == Some(etag) {
                     return AxumStatusCode::NOT_MODIFIED.into_response();
@@ -748,6 +901,36 @@ mod tests {
                 )
                     .into_response()
             }
+            (HOME_MANAGER_REPO, "release/2.0") => {
+                let etag = "\"hm-release-2.0-v1\"";
+                if if_none_match == Some(etag) {
+                    return AxumStatusCode::NOT_MODIFIED.into_response();
+                }
+                (
+                    AxumStatusCode::OK,
+                    [(header::ETAG, etag)],
+                    Json(json!({
+                        "ref": "refs/heads/release/2.0",
+                        "object": {
+                            "type": "commit",
+                            "sha": "aaaa2222bbbb3333cccc4444dddd5555eeee6666"
+                        }
+                    })),
+                )
+                    .into_response()
+            }
+            (HOME_MANAGER_REPO, "feat/c++#1") => (
+                AxumStatusCode::OK,
+                [(header::ETAG, "\"hm-feat-cpp-v1\"")],
+                Json(json!({
+                    "ref": "refs/heads/feat/c++#1",
+                    "object": {
+                        "type": "commit",
+                        "sha": "9999888877776666555544443333222211110000"
+                    }
+                })),
+            )
+                .into_response(),
             _ => (
                 AxumStatusCode::NOT_FOUND,
                 Json(json!({ "message": "Not Found" })),
@@ -758,15 +941,12 @@ mod tests {
 
     async fn handle_compare(
         State(state): State<Arc<MockServerState>>,
-        Path(spec): Path<String>,
+        OriginalUri(uri): OriginalUri,
+        Path((owner, repo, spec)): Path<(String, String, String)>,
         Query(query): Query<HashMap<String, String>>,
         headers: AxumHeaderMap,
     ) -> Response {
-        if let Err(resp) = state.record(
-            format!("/repos/NixOS/nixpkgs/compare/{spec}"),
-            query.clone(),
-            &headers,
-        ) {
+        if let Err(resp) = state.record(uri.path().to_string(), query.clone(), &headers) {
             return resp;
         }
 
@@ -780,12 +960,16 @@ mod tests {
                 .into_response();
         }
 
-        let status = match spec.as_str() {
-            "nixpkgs-unstable...sha-behind" => "behind",
-            "nixpkgs-unstable...sha-identical" => "identical",
-            "nixpkgs-unstable...sha-ahead" => "ahead",
-            "nixpkgs-unstable...sha-diverged" => "diverged",
-            "nixpkgs-unstable...sha-unknown" => "mystery",
+        let slug = format!("{owner}/{repo}");
+        let status = match (slug.as_str(), spec.as_str()) {
+            (NIXPKGS_REPO, "nixpkgs-unstable...sha-behind") => "behind",
+            (NIXPKGS_REPO, "nixpkgs-unstable...sha-identical") => "identical",
+            (NIXPKGS_REPO, "nixpkgs-unstable...sha-ahead") => "ahead",
+            (NIXPKGS_REPO, "nixpkgs-unstable...sha-diverged") => "diverged",
+            (NIXPKGS_REPO, "nixpkgs-unstable...sha-unknown") => "mystery",
+            (HOME_MANAGER_REPO, "release/2.0...sha-behind") => "behind",
+            (HOME_MANAGER_REPO, "release/2.0...sha-ahead") => "ahead",
+            (HOME_MANAGER_REPO, "feat/c++#1...sha-identical") => "identical",
             _ => {
                 return (
                     AxumStatusCode::NOT_FOUND,
@@ -798,13 +982,262 @@ mod tests {
         (AxumStatusCode::OK, Json(json!({ "status": status }))).into_response()
     }
 
+    #[test]
+    fn normalizes_api_root_and_strips_legacy_repo_suffixes() {
+        let c1 = GitHubClient::new("https://api.github.com/", None).unwrap();
+        assert_eq!(c1.api_root, "https://api.github.com");
+
+        let c2 = GitHubClient::new("https://api.github.com/repos/NixOS/nixpkgs", None).unwrap();
+        assert_eq!(c2.api_root, "https://api.github.com");
+
+        let c3 =
+            GitHubClient::new("  http://127.0.0.1:12345/repos/NixOS/nixpkgs/  ", None).unwrap();
+        assert_eq!(c3.api_root, "http://127.0.0.1:12345");
+
+        let c4 = GitHubClient::new(
+            "https://ghe.example.com/api/v3/repos/nix-community/home-manager/",
+            None,
+        )
+        .unwrap();
+        assert_eq!(c4.api_root, "https://ghe.example.com/api/v3");
+
+        let c5 = GitHubClient::new("https://ghe.example.com/api/v3/", None).unwrap();
+        assert_eq!(c5.api_root, "https://ghe.example.com/api/v3");
+
+        assert!(matches!(
+            GitHubClient::new("   ", None),
+            Err(GitHubError::Http(_))
+        ));
+        assert!(matches!(
+            GitHubClient::new("https://", None),
+            Err(GitHubError::Http(_))
+        ));
+        assert!(matches!(
+            GitHubClient::new("https:///", None),
+            Err(GitHubError::Http(_))
+        ));
+        assert!(matches!(
+            GitHubClient::new("://api.github.com", None),
+            Err(GitHubError::Http(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn queries_multiple_repositories_and_supports_legacy_repo_scoped_api_root() {
+        let state = Arc::new(MockServerState::default());
+        let server_root = spawn_mock_github(Arc::clone(&state)).await;
+
+        // Pass a legacy `/repos/NixOS/nixpkgs/` URL and verify the client strips it
+        // and successfully queries both `NixOS/nixpkgs` and `nix-community/home-manager`.
+        let legacy_url = format!("{server_root}/repos/NixOS/nixpkgs/");
+        let client = GitHubClient::new(legacy_url, None).unwrap();
+        assert_eq!(client.api_root, server_root);
+
+        let nixpkgs_issue = client.fetch_issue(NIXPKGS_REPO, 101, None).await.unwrap();
+        assert_eq!(
+            nixpkgs_issue,
+            ConditionalResponse::Modified {
+                data: GitHubIssueData {
+                    number: 101,
+                    title: "Build failure in foo".to_string(),
+                    html_url: "https://github.com/NixOS/nixpkgs/issues/101".to_string(),
+                    state: ItemState::Open,
+                    is_pull_request: false,
+                },
+                etag: Some("W/\"issue-101-etag\"".to_string()),
+            }
+        );
+
+        let hm_issue = client
+            .fetch_issue(HOME_MANAGER_REPO, 501, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            hm_issue,
+            ConditionalResponse::Modified {
+                data: GitHubIssueData {
+                    number: 501,
+                    title: "waybar: systemd integration broken".to_string(),
+                    html_url: "https://github.com/nix-community/home-manager/issues/501"
+                        .to_string(),
+                    state: ItemState::Open,
+                    is_pull_request: false,
+                },
+                etag: Some("\"hm-issue-501\"".to_string()),
+            }
+        );
+
+        let hm_pull = client
+            .fetch_pull(HOME_MANAGER_REPO, 5432, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            hm_pull,
+            ConditionalResponse::Modified {
+                data: GitHubPullData {
+                    number: 5432,
+                    title: "neovim: add lua plugin option".to_string(),
+                    html_url: "https://github.com/nix-community/home-manager/pull/5432".to_string(),
+                    state: ItemState::Closed,
+                    merged: true,
+                    base_ref: "release/2.0".to_string(),
+                    merge_commit_sha: Some("feedfacecafebeef".to_string()),
+                },
+                etag: Some("\"hm-pull-5432-etag\"".to_string()),
+            }
+        );
+
+        let requests = state.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].raw_path, "/repos/NixOS/nixpkgs/issues/101");
+        assert_eq!(
+            requests[1].raw_path,
+            "/repos/nix-community/home-manager/issues/501"
+        );
+        assert_eq!(
+            requests[2].raw_path,
+            "/repos/nix-community/home-manager/pulls/5432"
+        );
+    }
+
+    #[tokio::test]
+    async fn supports_slash_and_special_char_branches_in_ref_and_compare_endpoints() {
+        let state = Arc::new(MockServerState::default());
+        let server_root = spawn_mock_github(Arc::clone(&state)).await;
+        let client = GitHubClient::new(server_root, None).unwrap();
+
+        let head = client
+            .fetch_branch_head(HOME_MANAGER_REPO, "release/2.0", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            head,
+            ConditionalResponse::Modified {
+                data: "aaaa2222bbbb3333cccc4444dddd5555eeee6666".to_string(),
+                etag: Some("\"hm-release-2.0-v1\"".to_string()),
+            }
+        );
+
+        let cached_head = client
+            .fetch_branch_head(
+                HOME_MANAGER_REPO,
+                "release/2.0",
+                Some("\"hm-release-2.0-v1\""),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached_head, ConditionalResponse::NotModified);
+
+        let special_head = client
+            .fetch_branch_head(HOME_MANAGER_REPO, "feat/c++#1", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            special_head,
+            ConditionalResponse::Modified {
+                data: "9999888877776666555544443333222211110000".to_string(),
+                etag: Some("\"hm-feat-cpp-v1\"".to_string()),
+            }
+        );
+
+        assert!(
+            client
+                .is_commit_in_branch(HOME_MANAGER_REPO, "release/2.0", "sha-behind")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !client
+                .is_commit_in_branch(HOME_MANAGER_REPO, "release/2.0", "sha-ahead")
+                .await
+                .unwrap()
+        );
+        assert!(
+            client
+                .is_commit_in_branch(HOME_MANAGER_REPO, "feat/c++#1", "sha-identical")
+                .await
+                .unwrap()
+        );
+
+        let requests = state.requests.lock().unwrap();
+        assert_eq!(requests.len(), 6);
+        // `fetch_branch_head` keeps `/` segment separators while percent-encoding special chars per segment.
+        assert_eq!(
+            requests[0].raw_path,
+            "/repos/nix-community/home-manager/git/ref/heads/release/2.0"
+        );
+        assert_eq!(
+            requests[1].raw_path,
+            "/repos/nix-community/home-manager/git/ref/heads/release/2.0"
+        );
+        assert_eq!(
+            requests[2].raw_path,
+            "/repos/nix-community/home-manager/git/ref/heads/feat/c%2B%2B%231"
+        );
+        // `is_commit_in_branch` encodes `/` as `%2F` inside `/compare/{basehead}`.
+        assert_eq!(
+            requests[3].raw_path,
+            "/repos/nix-community/home-manager/compare/release%2F2.0...sha-behind"
+        );
+        assert_eq!(
+            requests[4].raw_path,
+            "/repos/nix-community/home-manager/compare/release%2F2.0...sha-ahead"
+        );
+        assert_eq!(
+            requests[5].raw_path,
+            "/repos/nix-community/home-manager/compare/feat%2Fc%2B%2B%231...sha-identical"
+        );
+    }
+
+    #[tokio::test]
+    async fn validates_repo_slugs_and_branch_names_before_sending_requests() {
+        let state = Arc::new(MockServerState::default());
+        let server_root = spawn_mock_github(Arc::clone(&state)).await;
+        let client = GitHubClient::new(server_root, None).unwrap();
+
+        assert!(matches!(
+            client.fetch_issue("not-a-repo", 1, None).await,
+            Err(GitHubError::Http(_))
+        ));
+        assert!(matches!(
+            client.fetch_pull("owner/repo/extra", 1, None).await,
+            Err(GitHubError::Http(_))
+        ));
+        assert!(matches!(
+            client.fetch_branch_head("../escape", "main", None).await,
+            Err(GitHubError::Http(_))
+        ));
+        assert!(matches!(
+            client.fetch_branch_head(NIXPKGS_REPO, "", None).await,
+            Err(GitHubError::Http(_))
+        ));
+        assert!(matches!(
+            client
+                .fetch_branch_head(NIXPKGS_REPO, "release//2.0", None)
+                .await,
+            Err(GitHubError::Http(_))
+        ));
+        assert!(matches!(
+            client
+                .fetch_branch_head(NIXPKGS_REPO, "release/../main", None)
+                .await,
+            Err(GitHubError::Http(_))
+        ));
+        assert!(matches!(
+            client.is_commit_in_branch(NIXPKGS_REPO, "main", "").await,
+            Err(GitHubError::Http(_))
+        ));
+
+        assert!(state.requests.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn detects_issue_vs_pr_and_handles_conditional_304() {
         let state = Arc::new(MockServerState::default());
-        let base_url = spawn_mock_github(Arc::clone(&state)).await;
-        let client = GitHubClient::new(base_url, None).unwrap();
+        let server_root = spawn_mock_github(Arc::clone(&state)).await;
+        let client = GitHubClient::new(server_root, None).unwrap();
 
-        let issue = client.fetch_issue(101, None).await.unwrap();
+        let issue = client.fetch_issue(NIXPKGS_REPO, 101, None).await.unwrap();
         assert_eq!(
             issue,
             ConditionalResponse::Modified {
@@ -820,12 +1253,12 @@ mod tests {
         );
 
         let not_modified = client
-            .fetch_issue(101, Some("W/\"issue-101-etag\""))
+            .fetch_issue(NIXPKGS_REPO, 101, Some("W/\"issue-101-etag\""))
             .await
             .unwrap();
         assert_eq!(not_modified, ConditionalResponse::NotModified);
 
-        let pr_item = client.fetch_issue(102, None).await.unwrap();
+        let pr_item = client.fetch_issue(NIXPKGS_REPO, 102, None).await.unwrap();
         assert_eq!(
             pr_item,
             ConditionalResponse::Modified {
@@ -853,10 +1286,10 @@ mod tests {
     #[tokio::test]
     async fn fetches_pull_details_and_conditional_304() {
         let state = Arc::new(MockServerState::default());
-        let base_url = spawn_mock_github(Arc::clone(&state)).await;
-        let client = GitHubClient::new(base_url, None).unwrap();
+        let server_root = spawn_mock_github(Arc::clone(&state)).await;
+        let client = GitHubClient::new(server_root, None).unwrap();
 
-        let open_pr = client.fetch_pull(201, None).await.unwrap();
+        let open_pr = client.fetch_pull(NIXPKGS_REPO, 201, None).await.unwrap();
         assert_eq!(
             open_pr,
             ConditionalResponse::Modified {
@@ -873,7 +1306,7 @@ mod tests {
             }
         );
 
-        let closed_unmerged = client.fetch_pull(202, None).await.unwrap();
+        let closed_unmerged = client.fetch_pull(NIXPKGS_REPO, 202, None).await.unwrap();
         assert_eq!(
             closed_unmerged,
             ConditionalResponse::Modified {
@@ -890,7 +1323,7 @@ mod tests {
             }
         );
 
-        let merged_pr = client.fetch_pull(203, None).await.unwrap();
+        let merged_pr = client.fetch_pull(NIXPKGS_REPO, 203, None).await.unwrap();
         assert_eq!(
             merged_pr,
             ConditionalResponse::Modified {
@@ -908,14 +1341,14 @@ mod tests {
         );
 
         let cached = client
-            .fetch_pull(203, Some("\"pull-203-etag\""))
+            .fetch_pull(NIXPKGS_REPO, 203, Some("\"pull-203-etag\""))
             .await
             .unwrap();
         assert_eq!(cached, ConditionalResponse::NotModified);
     }
 
     #[tokio::test]
-    async fn loads_bearer_token_from_tempfile_and_validates_errors() {
+    async fn loads_bearer_token_from_tempfile_redacts_debug_and_validates_errors() {
         let mut token_file = NamedTempFile::new().unwrap();
         writeln!(token_file, "  ghp_test_token_98765  ").unwrap();
 
@@ -923,11 +1356,15 @@ mod tests {
             requests: Mutex::new(Vec::new()),
             expected_token: Some("ghp_test_token_98765".to_string()),
         });
-        let base_url = spawn_mock_github(Arc::clone(&state)).await;
+        let server_root = spawn_mock_github(Arc::clone(&state)).await;
 
         let client =
-            GitHubClient::from_token_file(&base_url, Some(token_file.path())).expect("client");
-        let resp = client.fetch_issue(101, None).await.unwrap();
+            GitHubClient::from_token_file(&server_root, Some(token_file.path())).expect("client");
+        let debug_repr = format!("{client:?}");
+        assert!(!debug_repr.contains("ghp_test_token_98765"));
+        assert!(debug_repr.contains("has_token: true"));
+
+        let resp = client.fetch_issue(NIXPKGS_REPO, 101, None).await.unwrap();
         assert!(matches!(resp, ConditionalResponse::Modified { .. }));
 
         {
@@ -946,29 +1383,35 @@ mod tests {
                 Some("application/vnd.github+json")
             );
             assert_eq!(requests[0].api_version.as_deref(), Some("2022-11-28"));
-            assert_eq!(requests[0].path, "/repos/NixOS/nixpkgs/issues/101");
+            assert_eq!(requests[0].raw_path, "/repos/NixOS/nixpkgs/issues/101");
         }
+
+        // Empty token string returns GitHubError::Http.
+        assert!(matches!(
+            GitHubClient::new(&server_root, Some("   ".to_string())),
+            Err(GitHubError::Http(_))
+        ));
 
         // Empty token file returns GitHubError::Http.
         let mut empty_file = NamedTempFile::new().unwrap();
         writeln!(empty_file, "   ").unwrap();
-        let empty_err = GitHubClient::from_token_file(&base_url, Some(empty_file.path()));
+        let empty_err = GitHubClient::from_token_file(&server_root, Some(empty_file.path()));
         assert!(matches!(empty_err, Err(GitHubError::Http(_))));
 
         // Missing token file returns GitHubError::Http.
         let missing_path = empty_file.path().with_file_name("nonexistent-token-file");
-        let missing_err = GitHubClient::from_token_file(&base_url, Some(&missing_path));
+        let missing_err = GitHubClient::from_token_file(&server_root, Some(&missing_path));
         assert!(matches!(missing_err, Err(GitHubError::Http(_))));
     }
 
     #[tokio::test]
     async fn fetches_branch_head_and_respects_etag() {
         let state = Arc::new(MockServerState::default());
-        let base_url = spawn_mock_github(Arc::clone(&state)).await;
-        let client = GitHubClient::from_token_file(base_url, None).unwrap();
+        let server_root = spawn_mock_github(Arc::clone(&state)).await;
+        let client = GitHubClient::from_token_file(server_root, None).unwrap();
 
         let head = client
-            .fetch_branch_head("nixpkgs-unstable", None)
+            .fetch_branch_head(NIXPKGS_REPO, "nixpkgs-unstable", None)
             .await
             .unwrap();
         assert_eq!(
@@ -980,7 +1423,11 @@ mod tests {
         );
 
         let unchanged = client
-            .fetch_branch_head("nixpkgs-unstable", Some("\"branch-nixpkgs-unstable-v1\""))
+            .fetch_branch_head(
+                NIXPKGS_REPO,
+                "nixpkgs-unstable",
+                Some("\"branch-nixpkgs-unstable-v1\""),
+            )
             .await
             .unwrap();
         assert_eq!(unchanged, ConditionalResponse::NotModified);
@@ -989,36 +1436,36 @@ mod tests {
     #[tokio::test]
     async fn checks_commit_in_branch_with_lightweight_compare_query() {
         let state = Arc::new(MockServerState::default());
-        let base_url = spawn_mock_github(Arc::clone(&state)).await;
-        let client = GitHubClient::new(base_url, None).unwrap();
+        let server_root = spawn_mock_github(Arc::clone(&state)).await;
+        let client = GitHubClient::new(server_root, None).unwrap();
 
         assert!(
             client
-                .is_commit_in_branch("nixpkgs-unstable", "sha-behind")
+                .is_commit_in_branch(NIXPKGS_REPO, "nixpkgs-unstable", "sha-behind")
                 .await
                 .unwrap()
         );
         assert!(
             client
-                .is_commit_in_branch("nixpkgs-unstable", "sha-identical")
+                .is_commit_in_branch(NIXPKGS_REPO, "nixpkgs-unstable", "sha-identical")
                 .await
                 .unwrap()
         );
         assert!(
             !client
-                .is_commit_in_branch("nixpkgs-unstable", "sha-ahead")
+                .is_commit_in_branch(NIXPKGS_REPO, "nixpkgs-unstable", "sha-ahead")
                 .await
                 .unwrap()
         );
         assert!(
             !client
-                .is_commit_in_branch("nixpkgs-unstable", "sha-diverged")
+                .is_commit_in_branch(NIXPKGS_REPO, "nixpkgs-unstable", "sha-diverged")
                 .await
                 .unwrap()
         );
 
         let unexpected = client
-            .is_commit_in_branch("nixpkgs-unstable", "sha-unknown")
+            .is_commit_in_branch(NIXPKGS_REPO, "nixpkgs-unstable", "sha-unknown")
             .await;
         assert!(matches!(unexpected, Err(GitHubError::Http(_))));
 
@@ -1033,35 +1480,35 @@ mod tests {
     #[tokio::test]
     async fn maps_http_error_statuses_to_github_error_variants() {
         let state = Arc::new(MockServerState::default());
-        let base_url = spawn_mock_github(Arc::clone(&state)).await;
-        let client = GitHubClient::new(base_url, None).unwrap();
+        let server_root = spawn_mock_github(Arc::clone(&state)).await;
+        let client = GitHubClient::new(server_root, None).unwrap();
 
         assert!(matches!(
-            client.fetch_issue(404, None).await,
+            client.fetch_issue(NIXPKGS_REPO, 404, None).await,
             Err(GitHubError::NotFound(msg)) if msg.contains("Not Found")
         ));
         assert!(matches!(
-            client.fetch_issue(401, None).await,
+            client.fetch_issue(NIXPKGS_REPO, 401, None).await,
             Err(GitHubError::Unauthorized(msg)) if msg.contains("Bad credentials")
         ));
         assert!(matches!(
-            client.fetch_issue(429, None).await,
+            client.fetch_issue(NIXPKGS_REPO, 429, None).await,
             Err(GitHubError::RateLimited(msg)) if msg.contains("rate limit")
         ));
         assert!(matches!(
-            client.fetch_issue(403, None).await,
+            client.fetch_issue(NIXPKGS_REPO, 403, None).await,
             Err(GitHubError::RateLimited(_))
         ));
         assert!(matches!(
-            client.fetch_issue(4030, None).await,
+            client.fetch_issue(NIXPKGS_REPO, 4030, None).await,
             Err(GitHubError::RateLimited(_))
         ));
         assert!(matches!(
-            client.fetch_issue(4031, None).await,
+            client.fetch_issue(NIXPKGS_REPO, 4031, None).await,
             Err(GitHubError::Http(msg)) if msg.contains("HTTP 403")
         ));
         assert!(matches!(
-            client.fetch_issue(500, None).await,
+            client.fetch_issue(NIXPKGS_REPO, 500, None).await,
             Err(GitHubError::Http(msg)) if msg.contains("HTTP 500")
         ));
     }

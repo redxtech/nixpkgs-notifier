@@ -246,6 +246,23 @@ input {
   border: 1px solid var(--nixos-sky-border);
 }
 
+.config-chip {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.74rem;
+  font-weight: 500;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  color: var(--text-secondary);
+  background: var(--bg-pill);
+  border: 1px solid var(--border-subtle);
+}
+
+.config-chip[title],
+.repo-chip[title] {
+  cursor: help;
+}
+
 .brand-subtitle {
   margin: 2px 0 0;
   font-size: 0.88rem;
@@ -704,9 +721,11 @@ input {
 }
 
 .number-badge {
+  display: inline-flex;
+  align-items: baseline;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 0.83rem;
+  font-size: 0.82rem;
   font-weight: 700;
   color: var(--teal-text);
   background: var(--teal-bg);
@@ -714,6 +733,17 @@ input {
   padding: 1px 8px;
   border-radius: var(--radius-sm);
   flex-shrink: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.number-badge .ref-repo {
+  font-weight: 500;
+  opacity: 0.86;
+}
+
+.number-badge .ref-number {
+  font-weight: 700;
 }
 
 a.number-badge:hover {
@@ -910,7 +940,8 @@ a.sha-pill:hover {
   border-color: var(--teal-border);
 }
 
-.pipeline-stage.is-reached.tone-nixpkgs {
+.pipeline-stage.is-reached.tone-nixpkgs,
+.pipeline-stage.is-reached.tone-branch {
   color: var(--nixos-sky-text);
   background: var(--nixos-sky-bg);
   border-color: var(--nixos-sky-border);
@@ -942,6 +973,11 @@ a.sha-pill:hover {
   border-radius: 4px;
   background: rgba(148, 163, 184, 0.16);
   color: var(--text-secondary);
+}
+
+.stage-subtag-muted {
+  border: 1px dashed var(--border-default);
+  background: transparent;
 }
 
 /* Empty states */
@@ -1052,12 +1088,15 @@ a.sha-pill:hover {
   border: 1px solid var(--teal-border);
 }
 
+.milestone-badge.ms-branch,
+.milestone-badge.ms-nixpkgs-unstable,
 .milestone-badge.ms-pr_nixpkgs_unstable {
   color: var(--nixos-sky-text);
   background: var(--nixos-sky-bg);
   border: 1px solid var(--nixos-sky-border);
 }
 
+.milestone-badge.ms-nixos-unstable,
 .milestone-badge.ms-pr_nixos_unstable {
   color: var(--nixos-blue-text);
   background: var(--nixos-blue-bg);
@@ -1074,6 +1113,12 @@ a.sha-pill:hover {
   color: var(--purple-text);
   background: var(--purple-bg);
   border: 1px solid var(--purple-border);
+}
+
+.milestone-badge.ms-unknown {
+  color: var(--text-secondary);
+  background: var(--bg-pill);
+  border: 1px solid var(--border-default);
 }
 
 .delivery-cell-wrap {
@@ -1102,10 +1147,17 @@ a.sha-pill:hover {
   border: 1px solid var(--amber-border);
 }
 
-.delivery-badge.dl-skipped_baseline {
+.delivery-badge.dl-skipped_baseline,
+.delivery-badge.dl-unknown {
   color: var(--text-secondary);
   background: var(--bg-pill);
   border: 1px solid var(--border-default);
+}
+
+.delivery-badge.dl-skipped_disabled {
+  color: var(--text-secondary);
+  background: var(--bg-input);
+  border: 1px dashed var(--border-strong);
 }
 
 .error-badge {

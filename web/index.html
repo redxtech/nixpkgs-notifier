@@ -22,10 +22,15 @@
         <div class="brand-copy">
           <div class="brand-title-row">
             <h1 class="brand-title">nixpkgs-notifier</h1>
-            <span class="repo-chip">NixOS/nixpkgs</span>
+            <span
+              id="default-repo-chip"
+              class="repo-chip"
+              title="Default repository for bare item numbers: NixOS/nixpkgs"
+            >NixOS/nixpkgs</span>
+            <span id="config-summary-chip" class="config-chip" hidden></span>
           </div>
           <p class="brand-subtitle">
-            Track pull requests, issues, and unstable channel landings.
+            Track pull requests, issues, and branch landings across GitHub repositories.
           </p>
         </div>
       </div>
@@ -89,22 +94,23 @@
           <h2 id="ingest-heading" class="ingest-title">
             Watch a pull request or issue
           </h2>
-          <p class="ingest-hint">
-            Enter a bare number, <code>#number</code>, or a
-            <code>NixOS/nixpkgs</code> GitHub URL.
+          <p id="ingest-hint" class="ingest-hint">
+            Enter a bare number or <code>#number</code> for
+            <code id="ingest-default-repo">NixOS/nixpkgs</code>,
+            <code>owner/repo#number</code>, or a GitHub URL.
           </p>
         </div>
 
         <form id="ingest-form" class="ingest-form" novalidate>
           <label for="ingest-input" class="sr-only">
-            Pull request or issue number or URL
+            Pull request or issue identifier or GitHub URL
           </label>
           <input
             id="ingest-input"
             name="input"
             type="text"
             class="ingest-input"
-            placeholder="351234, #351234, or https://github.com/NixOS/nixpkgs/pull/351234"
+            placeholder="351234 (in NixOS/nixpkgs), owner/repo#42, or GitHub URL"
             autocomplete="off"
             spellcheck="false"
           >
@@ -195,13 +201,13 @@
                 <path d="M10.5 10.5L14 14" />
               </svg>
               <label for="search-input" class="sr-only">
-                Filter by number, title, or base branch
+                Filter by repository, number, title, or branch
               </label>
               <input
                 id="search-input"
                 type="search"
                 class="search-input"
-                placeholder="Filter #number, title, branch..."
+                placeholder="Filter repo, #number, title, branch..."
                 autocomplete="off"
                 spellcheck="false"
               >

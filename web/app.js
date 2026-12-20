@@ -1,29 +1,63 @@
 const AUTO_REFRESH_INTERVAL_MS = 15_000;
 const EVENTS_LIMIT = 50;
+const DEFAULT_REPO = "NixOS/nixpkgs";
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const REPO_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
 
 const MILESTONE_META = {
   pr_merged: {
     label: "Merged",
     detail: "Pull request merged (pr_merged)",
+    badgeClass: "ms-pr_merged",
   },
   pr_nixpkgs_unstable: {
     label: "nixpkgs-unstable",
     detail: "Landed in nixpkgs-unstable (pr_nixpkgs_unstable)",
+    badgeClass: "ms-pr_nixpkgs_unstable",
   },
   pr_nixos_unstable: {
     label: "nixos-unstable",
     detail: "Landed in nixos-unstable (pr_nixos_unstable)",
+    badgeClass: "ms-pr_nixos_unstable",
   },
   pr_closed: {
     label: "Closed (unmerged)",
     detail: "Pull request closed without merge (pr_closed)",
+    badgeClass: "ms-pr_closed",
   },
   issue_closed: {
     label: "Issue closed",
     detail: "Issue closed (issue_closed)",
+    badgeClass: "ms-issue_closed",
   },
 };
+
+function describeMilestone(rawCode) {
+  const code = typeof rawCode === "string" ? rawCode.trim() : "";
+  if (code.startsWith("branch:")) {
+    const branch = code.slice(7);
+    const label = branch || code;
+    let badgeClass = "ms-branch";
+    if (branch === "nixpkgs-unstable") {
+      badgeClass = "ms-branch ms-nixpkgs-unstable";
+    } else if (branch === "nixos-unstable") {
+      badgeClass = "ms-branch ms-nixos-unstable";
+    }
+    return {
+      label,
+      detail: `Landed in ${branch} (${code})`,
+      badgeClass,
+    };
+  }
+  if (Object.prototype.hasOwnProperty.call(MILESTONE_META, code)) {
+    return MILESTONE_META[code];
+  }
+  return {
+    label: code || "unknown",
+    detail: code || "Milestone event",
+    badgeClass: "ms-unknown",
+  };
+}
 
 const DELIVERY_META = {
   delivered: {
@@ -38,9 +72,14 @@ const DELIVERY_META = {
     label: "Baseline",
     detail: "Recorded at watch time. No notification sent (skipped_baseline).",
   },
+  skipped_disabled: {
+    label: "Muted",
+    detail: "Notification disabled by event filter (skipped_disabled)",
+  },
 };
 
 const state = {
+  config: null,
   items: [],
   events: [],
   hasLoadedOnce: false,
@@ -49,12 +88,15 @@ const state = {
   searchQuery: "",
   isPolling: false,
   isSubmitting: false,
-  removingNumbers: new Set(),
+  removingKeys: new Set(),
   refreshSeq: 0,
   refreshInFlight: false,
 };
 
 const dom = {
+  defaultRepoChip: document.getElementById("default-repo-chip"),
+  configSummaryChip: document.getElementById("config-summary-chip"),
+  ingestDefaultRepo: document.getElementById("ingest-default-repo"),
   healthBadge: document.getElementById("health-badge"),
   healthText: document.getElementById("health-text"),
   lastSynced: document.getElementById("last-synced"),
@@ -178,6 +220,85 @@ function pluralize(count, singular, plural = `${singular}s`) {
 
 function formatKindLabel(kind) {
   return kind === "issue" ? "Issue" : "PR";
+}
+
+function getActiveDefaultRepo() {
+  const configured = state.config?.default_repo;
+  if (typeof configured === "string" && configured.trim()) {
+    return configured.trim();
+  }
+  return DEFAULT_REPO;
+}
+
+function splitRepoSlug(rawRepo) {
+  if (typeof rawRepo !== "string") {
+    return null;
+  }
+  const trimmed = rawRepo.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const parts = trimmed.split("/");
+  if (parts.length !== 2) {
+    return null;
+  }
+  const [owner, name] = parts;
+  if (
+    !owner ||
+    !name ||
+    owner === "." ||
+    owner === ".." ||
+    name === "." ||
+    name === ".." ||
+    !REPO_SEGMENT_RE.test(owner) ||
+    !REPO_SEGMENT_RE.test(name)
+  ) {
+    return null;
+  }
+  return { owner, name };
+}
+
+function isNixpkgsRepo(rawRepo) {
+  return (
+    typeof rawRepo === "string" &&
+    rawRepo.trim().toLowerCase() === "nixos/nixpkgs"
+  );
+}
+
+function formatItemRef(rawRepo, number) {
+  const repo = typeof rawRepo === "string" ? rawRepo.trim() : "";
+  return repo ? `${repo}#${number}` : `#${number}`;
+}
+
+function itemIdentityKey(rawRepo, number) {
+  const repo = typeof rawRepo === "string" ? rawRepo.trim().toLowerCase() : "";
+  return `${repo}#${number}`;
+}
+
+function createItemRefBadge(rawUrl, rawRepo, number) {
+  const repo = typeof rawRepo === "string" ? rawRepo.trim() : "";
+  const numberPart = `#${number}`;
+  const children = repo
+    ? [
+        el("span", { className: "ref-repo", textContent: repo }),
+        el("span", { className: "ref-number", textContent: numberPart }),
+      ]
+    : [el("span", { className: "ref-number", textContent: numberPart })];
+
+  const validHref = safeExternalUrl(rawUrl);
+  if (validHref) {
+    return el(
+      "a",
+      {
+        href: validHref,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        className: "number-badge",
+      },
+      children
+    );
+  }
+  return el("span", { className: "number-badge" }, children);
 }
 
 const shortDateFormatter = new Intl.DateTimeFormat(undefined, {
@@ -318,6 +439,70 @@ async function refreshHealth() {
   }
 }
 
+function renderConfigSection() {
+  const defaultRepo = getActiveDefaultRepo();
+  if (dom.defaultRepoChip) {
+    dom.defaultRepoChip.textContent = defaultRepo;
+    dom.defaultRepoChip.title = `Default repository for bare item numbers: ${defaultRepo}`;
+  }
+  if (dom.ingestDefaultRepo) {
+    dom.ingestDefaultRepo.textContent = defaultRepo;
+  }
+  if (dom.ingestInput) {
+    dom.ingestInput.placeholder = `351234 (in ${defaultRepo}), owner/repo#42, or GitHub URL`;
+  }
+
+  if (!dom.configSummaryChip) {
+    return;
+  }
+  if (!state.config || typeof state.config !== "object") {
+    dom.configSummaryChip.hidden = true;
+    return;
+  }
+
+  const defaultBranches = Array.isArray(state.config.default_rule?.branches)
+    ? state.config.default_rule.branches
+    : [];
+  const reposMap =
+    state.config.repos &&
+    typeof state.config.repos === "object" &&
+    !Array.isArray(state.config.repos)
+      ? state.config.repos
+      : {};
+  const extraRepoEntries = Object.entries(reposMap).filter(
+    ([slug]) => slug.trim().toLowerCase() !== defaultRepo.toLowerCase()
+  );
+
+  const repoCount = 1 + extraRepoEntries.length;
+  const extraBranchCount = extraRepoEntries.reduce((sum, [, rule]) => {
+    const list = Array.isArray(rule?.branches) ? rule.branches : [];
+    return sum + list.length;
+  }, 0);
+  const totalBranchCount = defaultBranches.length + extraBranchCount;
+
+  const repoSummary = `${repoCount} ${pluralize(repoCount, "repo")}`;
+  const branchSummary = `${totalBranchCount} ${pluralize(
+    totalBranchCount,
+    "branch",
+    "branches"
+  )}`;
+  dom.configSummaryChip.textContent = `${repoSummary} · ${branchSummary}`;
+
+  const ruleTooltips = [
+    `${defaultRepo} (default): ${
+      defaultBranches.length > 0 ? defaultBranches.join(" → ") : "merge/close only"
+    }`,
+    ...extraRepoEntries.map(([slug, rule]) => {
+      const branches = Array.isArray(rule?.branches) ? rule.branches : [];
+      return `${slug}: ${
+        branches.length > 0 ? branches.join(" → ") : "merge/close only"
+      }`;
+    }),
+  ];
+  dom.configSummaryChip.title = `Configured repository rules — ${ruleTooltips.join(" • ")}`;
+  dom.configSummaryChip.hidden = false;
+}
+
 async function refreshDashboard({ silent = false } = {}) {
   if (state.refreshInFlight && silent) {
     return;
@@ -326,11 +511,13 @@ async function refreshDashboard({ silent = false } = {}) {
   state.refreshInFlight = true;
 
   try {
-    const [healthResult, itemsResult, eventsResult] = await Promise.allSettled([
-      requestJson("/api/v1/health"),
-      requestJson("/api/v1/items?status=all"),
-      requestJson(`/api/v1/events?limit=${EVENTS_LIMIT}`),
-    ]);
+    const [healthResult, configResult, itemsResult, eventsResult] =
+      await Promise.allSettled([
+        requestJson("/api/v1/health"),
+        requestJson("/api/v1/config"),
+        requestJson("/api/v1/items?status=all"),
+        requestJson(`/api/v1/events?limit=${EVENTS_LIMIT}`),
+      ]);
 
     if (seq !== state.refreshSeq) {
       return;
@@ -339,6 +526,14 @@ async function refreshDashboard({ silent = false } = {}) {
     const healthOk =
       healthResult.status === "fulfilled" &&
       Boolean(healthResult.value.data && healthResult.value.data.status === "ok");
+
+    if (
+      configResult.status === "fulfilled" &&
+      configResult.value.data &&
+      typeof configResult.value.data === "object"
+    ) {
+      state.config = configResult.value.data;
+    }
 
     let dataLoaded = false;
     let firstError = null;
@@ -375,6 +570,7 @@ async function refreshDashboard({ silent = false } = {}) {
       updateLastSyncedTimestamp(new Date());
     }
 
+    renderConfigSection();
     renderItemsSection();
     renderEventsSection();
   } finally {
@@ -389,24 +585,37 @@ function itemMatchesSearch(item, rawQuery) {
   if (!query) {
     return true;
   }
+  const repoText = String(item.repo ?? "").toLowerCase();
   const numberText = String(item.number ?? "");
   const hashNumberText = `#${numberText}`;
+  const repoRefText = repoText ? `${repoText}#${numberText}` : hashNumberText;
   const titleText = String(item.title ?? "").toLowerCase();
   const baseText = String(item.base_ref ?? "").toLowerCase();
   const shaText = String(item.merge_commit_sha ?? "").toLowerCase();
+  const targetBranchesMatch = Array.isArray(item.target_branches)
+    ? item.target_branches.some((branch) =>
+        String(branch).toLowerCase().includes(query)
+      )
+    : false;
 
   return (
+    repoText.includes(query) ||
+    repoRefText.includes(query) ||
     hashNumberText.includes(query) ||
     numberText.includes(query) ||
     titleText.includes(query) ||
     baseText.includes(query) ||
-    shaText.includes(query)
+    shaText.includes(query) ||
+    targetBranchesMatch
   );
 }
 
 function describeMilestoneOutcome(ev) {
   if (ev.is_baseline || ev.delivery_status === "skipped_baseline") {
     return "Baseline (recorded when added, no notification sent)";
+  }
+  if (ev.delivery_status === "skipped_disabled") {
+    return "Muted (notification disabled by event filter)";
   }
   if (ev.delivery_status === "delivered") {
     return ev.delivered_at
@@ -425,13 +634,26 @@ function buildReachedStageTitle(label, ev) {
   return `${label} — Reached ${formatUtcTimestamp(ev.reached_at)} • ${describeMilestoneOutcome(ev)}`;
 }
 
+function stageSubtagForEvent(ev) {
+  if (!ev) {
+    return null;
+  }
+  if (ev.is_baseline || ev.delivery_status === "skipped_baseline") {
+    return { text: "baseline", className: "stage-subtag" };
+  }
+  if (ev.delivery_status === "skipped_disabled") {
+    return { text: "muted", className: "stage-subtag stage-subtag-muted" };
+  }
+  return null;
+}
+
 function buildPipelineStage({
   label,
   statusClass,
   toneClass = "",
   indicator,
   title,
-  isBaseline = false,
+  subtag = null,
 }) {
   const classes = ["pipeline-stage", statusClass, toneClass]
     .filter(Boolean)
@@ -444,8 +666,8 @@ function buildPipelineStage({
       textContent: indicator,
     }),
     el("span", { textContent: label }),
-    isBaseline
-      ? el("span", { className: "stage-subtag", textContent: "baseline" })
+    subtag
+      ? el("span", { className: subtag.className, textContent: subtag.text })
       : null,
   ]);
 }
@@ -458,12 +680,34 @@ function buildArrow() {
   });
 }
 
+function branchStageTone(branchName, branchIndex) {
+  if (branchName === "nixpkgs-unstable") {
+    return "tone-nixpkgs";
+  }
+  if (branchName === "nixos-unstable") {
+    return "tone-nixos";
+  }
+  return branchIndex % 2 === 0 ? "tone-branch" : "tone-nixos";
+}
+
 function renderMilestonePipeline(item) {
   const milestones = Array.isArray(item.milestones) ? item.milestones : [];
   const byMilestone = new Map();
   for (const ev of milestones) {
     if (ev && typeof ev.milestone === "string") {
-      byMilestone.set(ev.milestone, ev);
+      const code = ev.milestone.trim();
+      byMilestone.set(code, ev);
+      if (
+        code === "pr_nixpkgs_unstable" &&
+        !byMilestone.has("branch:nixpkgs-unstable")
+      ) {
+        byMilestone.set("branch:nixpkgs-unstable", ev);
+      } else if (
+        code === "pr_nixos_unstable" &&
+        !byMilestone.has("branch:nixos-unstable")
+      ) {
+        byMilestone.set("branch:nixos-unstable", ev);
+      }
     }
   }
 
@@ -488,7 +732,7 @@ function renderMilestonePipeline(item) {
             toneClass: "tone-issue",
             indicator: "✓",
             title: buildReachedStageTitle("Closed", closedEvent),
-            isBaseline: Boolean(closedEvent.is_baseline),
+            subtag: stageSubtagForEvent(closedEvent),
           })
         : buildPipelineStage({
             label: "Closed",
@@ -507,22 +751,23 @@ function renderMilestonePipeline(item) {
         toneClass: "tone-unmerged",
         indicator: "✕",
         title: buildReachedStageTitle("Closed (unmerged)", closedPrEvent),
-        isBaseline: Boolean(closedPrEvent.is_baseline),
+        subtag: stageSubtagForEvent(closedPrEvent),
       })
     );
-  } else if (item.tracks_unstable) {
+  } else if (
+    Array.isArray(item.target_branches) &&
+    item.target_branches.length > 0
+  ) {
     const stages = [
       { key: "pr_merged", label: "Merged", tone: "tone-teal" },
-      {
-        key: "pr_nixpkgs_unstable",
-        label: "nixpkgs-unstable",
-        tone: "tone-nixpkgs",
-      },
-      {
-        key: "pr_nixos_unstable",
-        label: "nixos-unstable",
-        tone: "tone-nixos",
-      },
+      ...item.target_branches.map((rawBranch, branchIndex) => {
+        const branchName = String(rawBranch);
+        return {
+          key: `branch:${branchName}`,
+          label: branchName,
+          tone: branchStageTone(branchName, branchIndex),
+        };
+      }),
     ];
 
     stages.forEach((stage, index) => {
@@ -538,7 +783,7 @@ function renderMilestonePipeline(item) {
             toneClass: stage.tone,
             indicator: "✓",
             title: buildReachedStageTitle(stage.label, ev),
-            isBaseline: Boolean(ev.is_baseline),
+            subtag: stageSubtagForEvent(ev),
           })
         );
       } else {
@@ -553,8 +798,7 @@ function renderMilestonePipeline(item) {
       }
     });
   } else {
-    const targetBranch = item.base_ref || "release";
-    const stageLabel = `Merged (${targetBranch})`;
+    const stageLabel = item.base_ref ? `Merged (${item.base_ref})` : "Merged";
     const mergedEvent = byMilestone.get("pr_merged");
     if (mergedEvent) {
       nodes.push(
@@ -564,7 +808,7 @@ function renderMilestonePipeline(item) {
           toneClass: "tone-teal",
           indicator: "✓",
           title: buildReachedStageTitle(stageLabel, mergedEvent),
-          isBaseline: Boolean(mergedEvent.is_baseline),
+          subtag: stageSubtagForEvent(mergedEvent),
         })
       );
     } else {
@@ -591,19 +835,17 @@ function renderMilestonePipeline(item) {
 
 function renderItemCard(item) {
   const number = item.number;
-  const isRemoving = state.removingNumbers.has(number);
+  const repo = typeof item.repo === "string" ? item.repo.trim() : "";
+  const itemRef = formatItemRef(repo, number);
+  const identityKey = itemIdentityKey(repo, number);
+  const isRemoving = state.removingKeys.has(identityKey);
   const kindClass = item.kind === "issue" ? "kind-issue" : "kind-pr";
   const kindLabel = formatKindLabel(item.kind);
-  const numberText = `#${number}`;
 
-  const numberNode = createExternalLinkOrSpan(
-    item.html_url,
-    numberText,
-    "number-badge"
-  );
+  const numberNode = createItemRefBadge(item.html_url, repo, number);
   const titleNode = createExternalLinkOrSpan(
     item.html_url,
-    item.title || `${kindLabel} ${numberText}`,
+    item.title || `${kindLabel} ${itemRef}`,
     "item-title-link",
     "item-title-text"
   );
@@ -612,9 +854,9 @@ function renderItemCard(item) {
     type: "button",
     className: "btn btn-remove",
     disabled: isRemoving,
-    "aria-label": `Remove ${numberText}`,
+    "aria-label": `Remove ${itemRef}`,
     textContent: isRemoving ? "Removing..." : "Remove",
-    onClick: () => handleRemoveItem(number),
+    onClick: () => handleRemoveItem(item),
   });
 
   const isOpen = item.state === "open";
@@ -646,11 +888,16 @@ function renderItemCard(item) {
   if (item.merge_commit_sha) {
     const fullSha = String(item.merge_commit_sha);
     const shortSha = fullSha.slice(0, 7);
-    if (HEX_SHA_RE.test(fullSha)) {
+    const repoParts = splitRepoSlug(repo || getActiveDefaultRepo());
+    if (HEX_SHA_RE.test(fullSha) && repoParts) {
       metaNodes.push(
         el("a", {
           className: "meta-pill sha-pill",
-          href: `https://github.com/NixOS/nixpkgs/commit/${encodeURIComponent(fullSha)}`,
+          href: `https://github.com/${encodeURIComponent(
+            repoParts.owner
+          )}/${encodeURIComponent(repoParts.name)}/commit/${encodeURIComponent(
+            fullSha
+          )}`,
           target: "_blank",
           rel: "noopener noreferrer",
           title: `Merge commit ${fullSha}`,
@@ -668,7 +915,7 @@ function renderItemCard(item) {
     }
   }
 
-  if (item.kind === "pr") {
+  if (item.kind === "pr" && isNixpkgsRepo(repo)) {
     const trackerHref = `https://nixpk.gs/pr-tracker.html?pr=${encodeURIComponent(String(number))}`;
     metaNodes.push(
       el(
@@ -678,7 +925,7 @@ function renderItemCard(item) {
           href: trackerHref,
           target: "_blank",
           rel: "noopener noreferrer",
-          title: `Open PR #${number} on nixpk.gs PR tracker`,
+          title: `Open ${itemRef} on nixpk.gs PR tracker`,
         },
         [
           el("span", { textContent: "nixpk.gs tracker" }),
@@ -739,7 +986,7 @@ function renderEmptyItemsState({ activeCount, completedCount, totalCount }) {
       el("p", {
         className: "empty-body",
         textContent:
-          "Submit a NixOS/nixpkgs pull request or issue above to track its milestones.",
+          "Submit a pull request or issue above to track its milestones.",
       }),
     ]);
   }
@@ -766,7 +1013,7 @@ function renderEmptyItemsState({ activeCount, completedCount, totalCount }) {
     el("p", {
       className: "empty-body",
       textContent:
-        "Active items move here after they close, merge to a release branch, or reach nixos-unstable.",
+        "Active items move here after they close, merge without tracked branches, or reach every target branch.",
     }),
   ]);
 }
@@ -819,21 +1066,28 @@ function renderItemsSection() {
 }
 
 function renderEventRow(entry) {
-  const numberText = `#${entry.item_number}`;
+  const repo = typeof entry.repo === "string" ? entry.repo.trim() : "";
+  const itemRef = formatItemRef(repo, entry.item_number);
   const kindLabel = formatKindLabel(entry.item_kind);
   const kindClass = entry.item_kind === "issue" ? "kind-issue" : "kind-pr";
 
   const milestoneCode = String(entry.milestone || "");
-  const milestoneInfo = MILESTONE_META[milestoneCode] || {
-    label: milestoneCode || "unknown",
-    detail: milestoneCode || "Milestone event",
-  };
+  const milestoneInfo = describeMilestone(milestoneCode);
 
   const deliveryCode = String(entry.delivery_status || "");
-  const deliveryInfo = DELIVERY_META[deliveryCode] || {
-    label: deliveryCode || "unknown",
-    detail: deliveryCode || "Delivery status",
-  };
+  const hasKnownDelivery = Object.prototype.hasOwnProperty.call(
+    DELIVERY_META,
+    deliveryCode
+  );
+  const deliveryInfo = hasKnownDelivery
+    ? DELIVERY_META[deliveryCode]
+    : {
+        label: deliveryCode || "unknown",
+        detail: deliveryCode || "Delivery status",
+      };
+  const deliveryBadgeClass = hasKnownDelivery
+    ? `dl-${deliveryCode}`
+    : "dl-unknown";
 
   let deliveryTitle = deliveryInfo.detail;
   if (deliveryCode === "delivered" && entry.delivered_at) {
@@ -842,7 +1096,7 @@ function renderEventRow(entry) {
 
   const deliveryBadges = [
     el("span", {
-      className: `delivery-badge dl-${deliveryCode}`,
+      className: `delivery-badge ${deliveryBadgeClass}`,
       title: deliveryTitle,
       dataset: { deliveryStatus: deliveryCode },
       textContent: deliveryInfo.label,
@@ -872,7 +1126,7 @@ function renderEventRow(entry) {
     el("td", null, [
       el("div", { className: "event-item-cell" }, [
         el("div", { className: "event-item-top" }, [
-          createExternalLinkOrSpan(entry.html_url, numberText, "number-badge"),
+          createItemRefBadge(entry.html_url, repo, entry.item_number),
           el("span", {
             className: `kind-pill ${kindClass}`,
             textContent: kindLabel,
@@ -880,13 +1134,13 @@ function renderEventRow(entry) {
         ]),
         el("span", {
           className: "event-item-title",
-          textContent: entry.item_title || `${kindLabel} ${numberText}`,
+          textContent: entry.item_title || `${kindLabel} ${itemRef}`,
         }),
       ]),
     ]),
     el("td", null, [
       el("span", {
-        className: `milestone-badge ms-${milestoneCode}`,
+        className: `milestone-badge ${milestoneInfo.badgeClass}`,
         title: milestoneInfo.detail,
         dataset: { milestone: milestoneCode },
         textContent: milestoneInfo.label,
@@ -969,7 +1223,7 @@ async function handleIngestSubmit(event) {
       dom.ingestFeedback,
       dom.ingestFeedbackText,
       "error",
-      "Enter a pull request number, issue number, or NixOS/nixpkgs URL."
+      "Enter a number, owner/repo#number, or a GitHub pull request or issue URL."
     );
     dom.ingestInput.focus();
     return;
@@ -986,6 +1240,7 @@ async function handleIngestSubmit(event) {
     });
 
     const kindLabel = formatKindLabel(data.kind);
+    const itemRef = formatItemRef(data.repo || getActiveDefaultRepo(), data.number);
     const completedNote =
       data.tracking_status === "completed" ? " (completed)" : "";
 
@@ -994,14 +1249,14 @@ async function handleIngestSubmit(event) {
         dom.ingestFeedback,
         dom.ingestFeedbackText,
         "success",
-        `Added ${kindLabel} #${data.number}: ${data.title}${completedNote}`
+        `Added ${kindLabel} ${itemRef}: ${data.title}${completedNote}`
       );
     } else {
       showBanner(
         dom.ingestFeedback,
         dom.ingestFeedbackText,
         "info",
-        `Already watched: ${kindLabel} #${data.number} (${data.title})${completedNote}.`
+        `Already watched: ${kindLabel} ${itemRef} (${data.title})${completedNote}.`
       );
     }
 
@@ -1021,39 +1276,53 @@ async function handleIngestSubmit(event) {
   }
 }
 
-async function handleRemoveItem(number) {
-  if (state.removingNumbers.has(number)) {
+async function handleRemoveItem(item) {
+  const number = item.number;
+  const repo = typeof item.repo === "string" ? item.repo.trim() : "";
+  const identityKey = itemIdentityKey(repo, number);
+  if (state.removingKeys.has(identityKey)) {
     return;
   }
 
-  state.removingNumbers.add(number);
+  state.removingKeys.add(identityKey);
   renderItemsSection();
 
+  const itemRef = formatItemRef(repo, number);
+  const repoParts = repo ? splitRepoSlug(repo) : null;
+  const deleteUrl = repoParts
+    ? `/api/v1/items/${encodeURIComponent(repoParts.owner)}/${encodeURIComponent(
+        repoParts.name
+      )}/${encodeURIComponent(String(number))}`
+    : `/api/v1/items/${encodeURIComponent(String(number))}`;
+
   try {
-    await requestJson(`/api/v1/items/${encodeURIComponent(String(number))}`, {
+    await requestJson(deleteUrl, {
       method: "DELETE",
     });
 
-    state.items = state.items.filter((item) => item.number !== number);
-    state.removingNumbers.delete(number);
+    state.items = state.items.filter(
+      (candidate) =>
+        itemIdentityKey(candidate.repo, candidate.number) !== identityKey
+    );
+    state.removingKeys.delete(identityKey);
     renderItemsSection();
 
     showBanner(
       dom.statusBanner,
       dom.statusBannerText,
       "info",
-      `Removed #${number} from watched items.`
+      `Removed ${itemRef} from watched items.`
     );
 
     await refreshDashboard({ silent: true });
   } catch (err) {
-    state.removingNumbers.delete(number);
+    state.removingKeys.delete(identityKey);
     renderItemsSection();
     showBanner(
       dom.statusBanner,
       dom.statusBannerText,
       "error",
-      `Could not remove #${number}: ${err.message || "Request failed."}`
+      `Could not remove ${itemRef}: ${err.message || "Request failed."}`
     );
   }
 }

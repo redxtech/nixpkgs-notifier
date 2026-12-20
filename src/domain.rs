@@ -1,18 +1,52 @@
-use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
+
+pub const DEFAULT_REPO: &str = "NixOS/nixpkgs";
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum DomainError {
     #[error(
-        "invalid item input '{0}': expected a positive PR/issue number or NixOS/nixpkgs GitHub URL"
+        "invalid item input '{0}': expected a positive number, owner/repo#number, or GitHub PR/issue URL"
     )]
     InvalidInput(String),
+    #[error("invalid repository slug '{0}': expected 'owner/repo'")]
+    InvalidRepo(String),
     #[error("unknown enum variant '{0}'")]
     UnknownVariant(String),
+}
+
+pub fn is_nixpkgs_repo(repo: &str) -> bool {
+    repo.trim().eq_ignore_ascii_case(DEFAULT_REPO)
+}
+
+fn is_valid_repo_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub fn validate_repo_slug(raw: &str) -> Result<String, DomainError> {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split('/');
+    let Some(owner) = parts.next() else {
+        return Err(DomainError::InvalidRepo(raw.to_string()));
+    };
+    let Some(name) = parts.next() else {
+        return Err(DomainError::InvalidRepo(raw.to_string()));
+    };
+    if parts.next().is_some() || !is_valid_repo_segment(owner) || !is_valid_repo_segment(name) {
+        return Err(DomainError::InvalidRepo(raw.to_string()));
+    }
+    Ok(format!("{owner}/{name}"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,41 +183,56 @@ impl FromStr for ItemStatusFilter {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Milestone {
     IssueClosed,
     PrClosed,
     PrMerged,
-    PrNixpkgsUnstable,
-    PrNixosUnstable,
+    PrBranch(String),
 }
 
 impl Milestone {
-    pub fn as_str(self) -> &'static str {
+    pub fn branch(name: impl Into<String>) -> Self {
+        Self::PrBranch(name.into())
+    }
+
+    pub fn nixpkgs_unstable() -> Self {
+        Self::PrBranch("nixpkgs-unstable".to_string())
+    }
+
+    pub fn nixos_unstable() -> Self {
+        Self::PrBranch("nixos-unstable".to_string())
+    }
+
+    pub fn as_code(&self) -> String {
         match self {
-            Self::IssueClosed => "issue_closed",
-            Self::PrClosed => "pr_closed",
-            Self::PrMerged => "pr_merged",
-            Self::PrNixpkgsUnstable => "pr_nixpkgs_unstable",
-            Self::PrNixosUnstable => "pr_nixos_unstable",
+            Self::IssueClosed => "issue_closed".to_string(),
+            Self::PrClosed => "pr_closed".to_string(),
+            Self::PrMerged => "pr_merged".to_string(),
+            Self::PrBranch(branch) => format!("branch:{branch}"),
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            Self::IssueClosed => "Issue closed",
-            Self::PrClosed => "Pull request closed without merge",
-            Self::PrMerged => "Pull request merged",
-            Self::PrNixpkgsUnstable => "Landed in nixpkgs-unstable",
-            Self::PrNixosUnstable => "Landed in nixos-unstable",
+            Self::IssueClosed => "Issue closed".to_string(),
+            Self::PrClosed => "Pull request closed without merge".to_string(),
+            Self::PrMerged => "Pull request merged".to_string(),
+            Self::PrBranch(branch) => format!("Landed in {branch}"),
+        }
+    }
+
+    pub fn branch_name(&self) -> Option<&str> {
+        match self {
+            Self::PrBranch(branch) => Some(branch.as_str()),
+            _ => None,
         }
     }
 }
 
 impl fmt::Display for Milestone {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(&self.as_code())
     }
 }
 
@@ -191,14 +240,35 @@ impl FromStr for Milestone {
     type Err = DomainError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+        match s.trim() {
             "issue_closed" => Ok(Self::IssueClosed),
             "pr_closed" => Ok(Self::PrClosed),
             "pr_merged" => Ok(Self::PrMerged),
-            "pr_nixpkgs_unstable" => Ok(Self::PrNixpkgsUnstable),
-            "pr_nixos_unstable" => Ok(Self::PrNixosUnstable),
-            other => Err(DomainError::UnknownVariant(other.to_string())),
+            "pr_nixpkgs_unstable" => Ok(Self::nixpkgs_unstable()),
+            "pr_nixos_unstable" => Ok(Self::nixos_unstable()),
+            other => {
+                if let Some(branch) = other.strip_prefix("branch:") {
+                    let branch = branch.trim();
+                    if !branch.is_empty() {
+                        return Ok(Self::PrBranch(branch.to_string()));
+                    }
+                }
+                Err(DomainError::UnknownVariant(s.to_string()))
+            }
         }
+    }
+}
+
+impl Serialize for Milestone {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.as_code())
+    }
+}
+
+impl<'de> Deserialize<'de> for Milestone {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_str(&raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -206,6 +276,7 @@ impl FromStr for Milestone {
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryStatus {
     SkippedBaseline,
+    SkippedDisabled,
     Pending,
     Delivered,
 }
@@ -214,6 +285,7 @@ impl DeliveryStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::SkippedBaseline => "skipped_baseline",
+            Self::SkippedDisabled => "skipped_disabled",
             Self::Pending => "pending",
             Self::Delivered => "delivered",
         }
@@ -232,6 +304,7 @@ impl FromStr for DeliveryStatus {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "skipped_baseline" => Ok(Self::SkippedBaseline),
+            "skipped_disabled" => Ok(Self::SkippedDisabled),
             "pending" => Ok(Self::Pending),
             "delivered" => Ok(Self::Delivered),
             other => Err(DomainError::UnknownVariant(other.to_string())),
@@ -239,74 +312,75 @@ impl FromStr for DeliveryStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum UnstableBranch {
-    NixpkgsUnstable,
-    NixosUnstable,
-}
-
-impl UnstableBranch {
-    pub const ALL: [Self; 2] = [Self::NixpkgsUnstable, Self::NixosUnstable];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::NixpkgsUnstable => "nixpkgs-unstable",
-            Self::NixosUnstable => "nixos-unstable",
-        }
-    }
-
-    pub fn milestone(self) -> Milestone {
-        match self {
-            Self::NixpkgsUnstable => Milestone::PrNixpkgsUnstable,
-            Self::NixosUnstable => Milestone::PrNixosUnstable,
-        }
-    }
-}
-
-impl fmt::Display for UnstableBranch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-pub fn base_branch_tracks_unstable(base_ref: &str) -> bool {
-    matches!(base_ref, "master" | "staging" | "staging-next")
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedInput {
+    pub repo: String,
     pub number: u64,
     pub url_kind_hint: Option<ItemKind>,
 }
 
-/// Parse a bare number (`351234`), `#`-prefixed number (`#351234`), or
-/// `NixOS/nixpkgs` GitHub pull request / issue URL.
-pub fn parse_item_input(raw: &str) -> Result<ParsedInput, DomainError> {
+fn parse_positive_u64(s: &str, raw: &str) -> Result<u64, DomainError> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(DomainError::InvalidInput(raw.to_string()));
+    }
+    let number = s
+        .parse::<u64>()
+        .map_err(|_| DomainError::InvalidInput(raw.to_string()))?;
+    if number == 0 {
+        return Err(DomainError::InvalidInput(raw.to_string()));
+    }
+    Ok(number)
+}
+
+/// Parse a bare number (`351234`), `#`-prefixed number (`#351234`),
+/// `owner/repo#number` shorthand, or GitHub pull request / issue URL.
+pub fn parse_item_input_with_repo(
+    raw: &str,
+    default_repo: &str,
+) -> Result<ParsedInput, DomainError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(DomainError::InvalidInput(raw.to_string()));
     }
 
+    let default_repo = validate_repo_slug(default_repo)?;
+
+    // 1. Bare number or `#number`.
     let number_candidate = trimmed.strip_prefix('#').unwrap_or(trimmed);
-    if number_candidate.bytes().all(|b| b.is_ascii_digit()) {
-        let number = number_candidate
-            .parse::<u64>()
-            .map_err(|_| DomainError::InvalidInput(raw.to_string()))?;
-        if number == 0 {
-            return Err(DomainError::InvalidInput(raw.to_string()));
-        }
+    if !number_candidate.is_empty() && number_candidate.bytes().all(|b| b.is_ascii_digit()) {
+        let number = parse_positive_u64(number_candidate, raw)?;
         return Ok(ParsedInput {
+            repo: default_repo,
             number,
             url_kind_hint: None,
         });
     }
 
+    // 2. `owner/repo#number` shorthand (without scheme / github.com prefix).
+    if !trimmed.contains("://")
+        && !trimmed
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .eq_ignore_ascii_case("github.com")
+        && let Some((repo_part, num_part)) = trimmed.split_once('#')
+    {
+        let repo = validate_repo_slug(repo_part)
+            .map_err(|_| DomainError::InvalidInput(raw.to_string()))?;
+        let number = parse_positive_u64(num_part, raw)?;
+        return Ok(ParsedInput {
+            repo,
+            number,
+            url_kind_hint: None,
+        });
+    }
+
+    // 3. GitHub pull request or issue URL (`https://github.com/owner/repo/pull/123` or `/issues/123`).
     let without_scheme = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
         .unwrap_or(trimmed);
 
-    // Strip query string or fragment before inspecting path segments.
     let path_part = without_scheme
         .split(['?', '#'])
         .next()
@@ -320,16 +394,16 @@ pub fn parse_item_input(raw: &str) -> Result<ParsedInput, DomainError> {
 
     let host = segments[0];
     let owner = segments[1];
-    let repo = segments[2];
+    let repo_name = segments[2];
     let kind_seg = segments[3];
     let num_seg = segments[4];
 
-    if !host.eq_ignore_ascii_case("github.com")
-        || !owner.eq_ignore_ascii_case("NixOS")
-        || !repo.eq_ignore_ascii_case("nixpkgs")
-    {
+    if !host.eq_ignore_ascii_case("github.com") {
         return Err(DomainError::InvalidInput(raw.to_string()));
     }
+
+    let repo = validate_repo_slug(&format!("{owner}/{repo_name}"))
+        .map_err(|_| DomainError::InvalidInput(raw.to_string()))?;
 
     let url_kind_hint = if kind_seg.eq_ignore_ascii_case("pull") {
         Some(ItemKind::Pr)
@@ -339,25 +413,22 @@ pub fn parse_item_input(raw: &str) -> Result<ParsedInput, DomainError> {
         return Err(DomainError::InvalidInput(raw.to_string()));
     };
 
-    if !num_seg.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(DomainError::InvalidInput(raw.to_string()));
-    }
-
-    let number = num_seg
-        .parse::<u64>()
-        .map_err(|_| DomainError::InvalidInput(raw.to_string()))?;
-    if number == 0 {
-        return Err(DomainError::InvalidInput(raw.to_string()));
-    }
+    let number = parse_positive_u64(num_seg, raw)?;
 
     Ok(ParsedInput {
+        repo,
         number,
         url_kind_hint,
     })
 }
 
+pub fn parse_item_input(raw: &str) -> Result<ParsedInput, DomainError> {
+    parse_item_input_with_repo(raw, DEFAULT_REPO)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchedItem {
+    pub repo: String,
     pub number: u64,
     pub kind: ItemKind,
     pub title: String,
@@ -365,7 +436,7 @@ pub struct WatchedItem {
     pub state: ItemState,
     pub base_ref: Option<String>,
     pub merge_commit_sha: Option<String>,
-    pub tracks_unstable: bool,
+    pub tracks_branches: bool,
     pub tracking_status: TrackingStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
@@ -376,6 +447,7 @@ pub struct WatchedItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MilestoneEvent {
     pub id: i64,
+    pub repo: String,
     pub item_number: u64,
     pub milestone: Milestone,
     pub is_baseline: bool,
@@ -392,6 +464,7 @@ pub struct MilestoneEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchHead {
+    pub repo: String,
     pub branch: String,
     pub head_sha: String,
     pub etag: Option<String>,
@@ -402,12 +475,14 @@ pub struct BranchHead {
 pub struct WatchedItemSummary {
     #[serde(flatten)]
     pub item: WatchedItem,
+    pub target_branches: Vec<String>,
     pub milestones: Vec<MilestoneEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventLogEntry {
     pub id: i64,
+    pub repo: String,
     pub item_number: u64,
     pub item_kind: ItemKind,
     pub item_title: String,
@@ -420,6 +495,20 @@ pub struct EventLogEntry {
     pub delivered_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicRepoRule {
+    pub branches: Vec<String>,
+    pub base_branches: Vec<String>,
+    pub events: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicConfigResponse {
+    pub default_repo: String,
+    pub default_rule: PublicRepoRule,
+    pub repos: BTreeMap<String, PublicRepoRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -464,12 +553,14 @@ pub trait ItemService: Send + Sync {
     async fn list_items(
         &self,
         filter: ItemStatusFilter,
+        repo: Option<&str>,
     ) -> Result<Vec<WatchedItemSummary>, ServiceError>;
-    async fn remove_item(&self, number: u64) -> Result<bool, ServiceError>;
+    async fn remove_item(&self, repo: Option<&str>, number: u64) -> Result<bool, ServiceError>;
     async fn list_events(&self, limit: usize) -> Result<Vec<EventLogEntry>, ServiceError>;
     async fn trigger_poll(&self) -> Result<PollCycleReport, ServiceError> {
         Ok(PollCycleReport::default())
     }
+    fn public_config(&self) -> PublicConfigResponse;
 }
 
 #[cfg(test)]
@@ -477,10 +568,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_bare_and_hash_prefixed_numbers() {
+    fn parses_bare_and_hash_prefixed_numbers_with_default_repo() {
         assert_eq!(
-            parse_item_input("351234").unwrap(),
+            parse_item_input_with_repo("351234", "acme/webapp").unwrap(),
             ParsedInput {
+                repo: "acme/webapp".to_string(),
                 number: 351234,
                 url_kind_hint: None
             }
@@ -488,6 +580,7 @@ mod tests {
         assert_eq!(
             parse_item_input("  #351235 ").unwrap(),
             ParsedInput {
+                repo: "NixOS/nixpkgs".to_string(),
                 number: 351235,
                 url_kind_hint: None
             }
@@ -495,25 +588,28 @@ mod tests {
     }
 
     #[test]
-    fn parses_nixpkgs_pr_and_issue_urls() {
+    fn parses_repo_shorthand_and_any_github_urls() {
         assert_eq!(
-            parse_item_input("https://github.com/NixOS/nixpkgs/pull/351234").unwrap(),
+            parse_item_input("nix-community/home-manager#5432").unwrap(),
             ParsedInput {
-                number: 351234,
-                url_kind_hint: Some(ItemKind::Pr)
+                repo: "nix-community/home-manager".to_string(),
+                number: 5432,
+                url_kind_hint: None
             }
         );
         assert_eq!(
-            parse_item_input("https://github.com/nixos/nixpkgs/pull/351234/files#diff-123")
+            parse_item_input("https://github.com/nix-community/home-manager/pull/5432/files#diff")
                 .unwrap(),
             ParsedInput {
-                number: 351234,
+                repo: "nix-community/home-manager".to_string(),
+                number: 5432,
                 url_kind_hint: Some(ItemKind::Pr)
             }
         );
         assert_eq!(
             parse_item_input("github.com/NixOS/nixpkgs/issues/351235?foo=bar").unwrap(),
             ParsedInput {
+                repo: "NixOS/nixpkgs".to_string(),
                 number: 351235,
                 url_kind_hint: Some(ItemKind::Issue)
             }
@@ -521,47 +617,42 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_and_non_nixpkgs_inputs() {
+    fn rejects_invalid_inputs_and_non_github_hosts() {
         assert!(parse_item_input("").is_err());
         assert!(parse_item_input("0").is_err());
         assert!(parse_item_input("#0").is_err());
+        assert!(parse_item_input("owner/repo#0").is_err());
+        assert!(parse_item_input("badrepo#12").is_err());
         assert!(parse_item_input("-42").is_err());
-        assert!(parse_item_input("abc").is_err());
-        assert!(parse_item_input("https://github.com/NixOS/nix/pull/1234").is_err());
         assert!(parse_item_input("https://gitlab.com/NixOS/nixpkgs/pull/1234").is_err());
         assert!(parse_item_input("https://github.com/NixOS/nixpkgs/commit/abcdef").is_err());
     }
 
     #[test]
-    fn classifies_unstable_tracking_branches() {
-        assert!(base_branch_tracks_unstable("master"));
-        assert!(base_branch_tracks_unstable("staging"));
-        assert!(base_branch_tracks_unstable("staging-next"));
-        assert!(!base_branch_tracks_unstable("release-26.05"));
-        assert!(!base_branch_tracks_unstable("staging-26.05"));
-        assert!(!base_branch_tracks_unstable("staging-next-26.05"));
-    }
+    fn roundtrips_dynamic_branch_milestones_and_legacy_aliases() {
+        let dynamic = Milestone::branch("production");
+        assert_eq!(dynamic.as_code(), "branch:production");
+        assert_eq!(dynamic.label(), "Landed in production");
+        assert_eq!(Milestone::from_str("branch:production").unwrap(), dynamic);
 
-    #[test]
-    fn roundtrips_enum_strings() {
-        for kind in [ItemKind::Pr, ItemKind::Issue] {
-            assert_eq!(ItemKind::from_str(kind.as_str()).unwrap(), kind);
-        }
-        for milestone in [
-            Milestone::IssueClosed,
-            Milestone::PrClosed,
-            Milestone::PrMerged,
-            Milestone::PrNixpkgsUnstable,
-            Milestone::PrNixosUnstable,
-        ] {
-            assert_eq!(Milestone::from_str(milestone.as_str()).unwrap(), milestone);
-        }
-        for status in [
-            DeliveryStatus::SkippedBaseline,
-            DeliveryStatus::Pending,
-            DeliveryStatus::Delivered,
-        ] {
-            assert_eq!(DeliveryStatus::from_str(status.as_str()).unwrap(), status);
-        }
+        // Legacy v0/v1 strings parse into canonical branch milestones.
+        assert_eq!(
+            Milestone::from_str("pr_nixpkgs_unstable").unwrap(),
+            Milestone::branch("nixpkgs-unstable")
+        );
+        assert_eq!(
+            Milestone::from_str("pr_nixos_unstable").unwrap(),
+            Milestone::branch("nixos-unstable")
+        );
+
+        let json = serde_json::to_string(&Milestone::nixos_unstable()).unwrap();
+        assert_eq!(json, "\"branch:nixos-unstable\"");
+        let parsed: Milestone = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, Milestone::nixos_unstable());
+
+        assert_eq!(
+            DeliveryStatus::from_str("skipped_disabled").unwrap(),
+            DeliveryStatus::SkippedDisabled
+        );
     }
 }

@@ -4,5 +4,5 @@ context: |
   Target stack: Rust single-binary service (daemon + CLI subcommands + embedded web dashboard) backed by SQLite.
   Nix flake requirements: provide package, dockerImage (on Linux systems via pkgs.dockerTools.buildLayeredImage), devShell, nixosModules.default, and homeManagerModules.default.
   Keep shared Nix module options in a single shared Nix file imported by both the NixOS and Home Manager modules.
-  Never expose secrets (GitHub tokens, webhook URLs) as plain Nix strings in the Nix store or baked into container image layers. Read secrets at runtime from file paths (*File options or runtime-mounted secret files).
+  Support configuring the Discord webhook URL and optional GitHub token directly as strings (CLI flags, environment variables, TOML config, and Nix options) as well as optional *File runtime secret paths. Never bake secrets into the shared container image derivation.
   Embed web dashboard static assets directly into the Rust binary so NixOS, Home Manager, and Docker deployments require no external asset directories.

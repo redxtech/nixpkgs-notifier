@@ -12,8 +12,13 @@ let
     inherit lib defaultPackage;
   };
 
+  effectiveConfigFile =
+    if cfg.configFile != null then cfg.configFile else shared.mkGeneratedConfigFile pkgs cfg;
+
   coreArgs = [
     "serve"
+    "--config"
+    "${effectiveConfigFile}"
     "--listen"
     cfg.listenAddress
     "--db-path"
@@ -22,22 +27,18 @@ let
     (toString cfg.pollInterval)
   ];
 
-  watchArgs = lib.concatMap (item: [
-    "--watch"
-    (toString item)
-  ]) cfg.watch;
-
   commandParts =
     [
       "exec"
       (lib.escapeShellArg (lib.getExe cfg.package))
       (lib.escapeShellArgs coreArgs)
-      ''--discord-webhook-url-file "$CREDENTIALS_DIRECTORY/discord-webhook"''
     ]
     ++ lib.optional (
+      cfg.discordWebhookUrlFile != null
+    ) ''--discord-webhook-url-file "$CREDENTIALS_DIRECTORY/discord-webhook"''
+    ++ lib.optional (
       cfg.githubTokenFile != null
-    ) ''--github-token-file "$CREDENTIALS_DIRECTORY/github-token"''
-    ++ lib.optional (watchArgs != [ ]) (lib.escapeShellArgs watchArgs);
+    ) ''--github-token-file "$CREDENTIALS_DIRECTORY/github-token"'';
 in
 {
   options.services.nixpkgs-notifier = shared.options;
@@ -63,9 +64,9 @@ in
         DynamicUser = true;
         StateDirectory = "nixpkgs-notifier";
         LoadCredential =
-          [
-            "discord-webhook:${cfg.discordWebhookUrlFile}"
-          ]
+          lib.optional (
+            cfg.discordWebhookUrlFile != null
+          ) "discord-webhook:${cfg.discordWebhookUrlFile}"
           ++ lib.optional (cfg.githubTokenFile != null) "github-token:${cfg.githubTokenFile}";
         ProtectSystem = "strict";
         ProtectHome = true;

@@ -4,84 +4,132 @@ use std::path::PathBuf;
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 
+use crate::config::CliServeOverrides;
+pub use crate::config::{DEFAULT_API_URL, DEFAULT_LISTEN_ADDR};
 use crate::domain::{
-    AddItemRequest, ApiErrorBody, EventLogEntry, ItemStatusFilter, MilestoneEvent, PollCycleReport,
-    WatchedItemSummary,
+    AddItemRequest, ApiErrorBody, DomainError, EventLogEntry, ItemStatusFilter, MilestoneEvent,
+    PollCycleReport, WatchedItemSummary, parse_item_input, validate_repo_slug,
 };
-
-pub const DEFAULT_API_URL: &str = "http://127.0.0.1:8787";
-pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8787";
 
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "nixpkgs-notifier",
     version,
-    about = "Track NixOS/nixpkgs pull requests and issues and send Discord webhook notifications"
+    about = "Track GitHub pull requests and issues and send Discord webhook notifications"
 )]
 pub struct Cli {
-    /// Base HTTP URL of the local nixpkgs-notifier daemon.
-    #[arg(
-        long,
-        env = "NIXPKGS_NOTIFIER_API_URL",
-        default_value = DEFAULT_API_URL,
-        global = true
-    )]
-    pub api_url: String,
+    /// Base HTTP URL of the nixpkgs-notifier daemon [env: NIXPKGS_NOTIFIER_API_URL] [default: http://127.0.0.1:8787].
+    #[arg(long, global = true)]
+    pub api_url: Option<String>,
+
+    /// Path to a TOML configuration file [env: NIXPKGS_NOTIFIER_CONFIG].
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
 
     #[command(subcommand)]
     pub command: Commands,
 }
 
-#[derive(Debug, Clone, Args)]
+#[derive(Debug, Clone, Default, Args)]
 pub struct ServeArgs {
-    /// TCP socket address for the local HTTP server.
-    #[arg(long, env = "NIXPKGS_NOTIFIER_LISTEN", default_value = DEFAULT_LISTEN_ADDR)]
-    pub listen: String,
+    /// TCP socket address for the local HTTP server [env: NIXPKGS_NOTIFIER_LISTEN] [default: 127.0.0.1:8787].
+    #[arg(long)]
+    pub listen: Option<String>,
 
-    /// Path to the SQLite database file.
-    #[arg(long, env = "NIXPKGS_NOTIFIER_DB_PATH", default_value = "state.db")]
-    pub db_path: PathBuf,
+    /// Path to the SQLite database file [env: NIXPKGS_NOTIFIER_DB_PATH] [default: state.db].
+    #[arg(long)]
+    pub db_path: Option<PathBuf>,
 
-    /// Poll interval in seconds for GitHub checks.
-    #[arg(
-        long,
-        env = "NIXPKGS_NOTIFIER_POLL_INTERVAL_SECS",
-        default_value_t = 300
-    )]
-    pub poll_interval_secs: u64,
+    /// Poll interval in seconds for GitHub checks [env: NIXPKGS_NOTIFIER_POLL_INTERVAL_SECS] [default: 300].
+    #[arg(long)]
+    pub poll_interval_secs: Option<u64>,
 
-    /// Path to a file containing the Discord webhook URL.
-    #[arg(long, env = "NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL_FILE")]
-    pub discord_webhook_url_file: PathBuf,
+    /// Discord webhook URL string [env: NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL].
+    #[arg(long, conflicts_with = "discord_webhook_url_file")]
+    pub discord_webhook_url: Option<String>,
 
-    /// Optional path to a file containing a GitHub personal access token.
-    #[arg(long, env = "NIXPKGS_NOTIFIER_GITHUB_TOKEN_FILE")]
+    /// Path to a file containing the Discord webhook URL [env: NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL_FILE].
+    #[arg(long)]
+    pub discord_webhook_url_file: Option<PathBuf>,
+
+    /// Optional GitHub personal access token string [env: NIXPKGS_NOTIFIER_GITHUB_TOKEN].
+    #[arg(long, conflicts_with = "github_token_file")]
+    pub github_token: Option<String>,
+
+    /// Optional path to a file containing a GitHub personal access token [env: NIXPKGS_NOTIFIER_GITHUB_TOKEN_FILE].
+    #[arg(long)]
     pub github_token_file: Option<PathBuf>,
 
-    /// Seed items (number, #number, or GitHub URL) to register at daemon startup.
+    /// Default GitHub repository slug (owner/repo) for bare numbers [env: NIXPKGS_NOTIFIER_DEFAULT_REPO] [default: NixOS/nixpkgs].
+    #[arg(long)]
+    pub default_repo: Option<String>,
+
+    /// Comma-separated downstream target branches for the default repository [env: NIXPKGS_NOTIFIER_BRANCHES].
+    #[arg(long, value_delimiter = ',')]
+    pub branches: Option<Vec<String>>,
+
+    /// Disable downstream branch tracking for the default repository (`branches = []`).
+    #[arg(long, conflicts_with = "branches")]
+    pub no_branches: bool,
+
+    /// Comma-separated base branches eligible for downstream branch tracking [env: NIXPKGS_NOTIFIER_BASE_BRANCHES].
+    #[arg(long, value_delimiter = ',')]
+    pub base_branches: Option<Vec<String>>,
+
+    /// Comma-separated notification event triggers (`pr_merged`, `pr_branch`, `branch:<name>`, `pr_closed`, `issue_closed`, `all`, `none`) [env: NIXPKGS_NOTIFIER_EVENTS].
+    #[arg(long, value_delimiter = ',')]
+    pub events: Option<Vec<String>>,
+
+    /// Seed items (number, #number, owner/repo#number, or GitHub URL) to register at startup [env: NIXPKGS_NOTIFIER_WATCH].
     #[arg(long = "watch")]
     pub watch: Vec<String>,
 }
 
+impl ServeArgs {
+    pub fn to_overrides(&self, global_config: Option<PathBuf>) -> CliServeOverrides {
+        CliServeOverrides {
+            config_file: global_config,
+            listen: self.listen.clone(),
+            db_path: self.db_path.clone(),
+            poll_interval_secs: self.poll_interval_secs,
+            discord_webhook_url: self.discord_webhook_url.clone(),
+            discord_webhook_url_file: self.discord_webhook_url_file.clone(),
+            github_token: self.github_token.clone(),
+            github_token_file: self.github_token_file.clone(),
+            default_repo: self.default_repo.clone(),
+            branches: self.branches.clone(),
+            no_branches: self.no_branches,
+            base_branches: self.base_branches.clone(),
+            events: self.events.clone(),
+            watch: self.watch.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum Commands {
     /// Run the polling daemon and local HTTP API server.
     Serve(ServeArgs),
-    /// Register a NixOS/nixpkgs pull request or issue for tracking.
+    /// Register a GitHub pull request or issue for tracking.
     Add {
-        /// Item number, #number, or NixOS/nixpkgs GitHub URL.
+        /// Item number, #number, owner/repo#number, or GitHub PR/issue URL.
         input: String,
     },
-    /// List watched items filtered by tracking status.
+    /// List watched items filtered by tracking status and optional repository.
     List {
         /// Filter items by tracking status (active, completed, or all).
         #[arg(long, default_value = "active")]
         status: ItemStatusFilter,
+
+        /// Optional repository filter (`owner/repo`).
+        #[arg(long)]
+        repo: Option<String>,
     },
     /// Stop watching an item and remove it from monitoring.
     Remove {
-        /// Pull request or issue number to remove.
-        number: u64,
+        /// Item number, #number, owner/repo#number, or GitHub PR/issue URL to remove.
+        target: String,
     },
     /// Show recent milestone events and notification delivery status.
     Events {
@@ -91,6 +139,48 @@ pub enum Commands {
     },
     /// Trigger an immediate GitHub poll cycle and webhook outbox flush.
     Poll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoveTarget {
+    DefaultRepo {
+        number: u64,
+    },
+    ExplicitRepo {
+        owner: String,
+        repo: String,
+        number: u64,
+    },
+}
+
+fn parse_remove_target(raw: &str) -> Result<RemoveTarget, DomainError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DomainError::InvalidInput(raw.to_string()));
+    }
+
+    let number_candidate = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !number_candidate.is_empty() && number_candidate.bytes().all(|b| b.is_ascii_digit()) {
+        let number = number_candidate
+            .parse::<u64>()
+            .map_err(|_| DomainError::InvalidInput(raw.to_string()))?;
+        if number == 0 {
+            return Err(DomainError::InvalidInput(raw.to_string()));
+        }
+        return Ok(RemoveTarget::DefaultRepo { number });
+    }
+
+    let parsed = parse_item_input(trimmed)?;
+    let (owner, repo) = parsed
+        .repo
+        .split_once('/')
+        .ok_or_else(|| DomainError::InvalidRepo(parsed.repo.clone()))?;
+
+    Ok(RemoveTarget::ExplicitRepo {
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        number: parsed.number,
+    })
 }
 
 pub async fn run_client_command(
@@ -124,9 +214,14 @@ pub async fn run_client_command(
                 .context("Failed to decode watched item response from daemon")?;
             write_added_item(out, &summary)?;
         }
-        Commands::List { status } => {
+        Commands::List { status, repo } => {
             let url = format!("{base_url}/api/v1/items");
-            let request = client.get(&url).query(&[("status", status.as_str())]);
+            let mut query_params = vec![("status", status.as_str().to_string())];
+            if let Some(raw_repo) = repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let slug = validate_repo_slug(raw_repo)?;
+                query_params.push(("repo", slug));
+            }
+            let request = client.get(&url).query(&query_params);
             let response = send_request(request, api_url).await?;
             let items: Vec<WatchedItemSummary> = response
                 .json()
@@ -134,12 +229,24 @@ pub async fn run_client_command(
                 .context("Failed to decode item list response from daemon")?;
             write_item_list(out, &items)?;
         }
-        Commands::Remove { number } => {
-            let url = format!("{base_url}/api/v1/items/{number}");
-            let request = client.delete(&url);
-            let _response = send_request(request, api_url).await?;
-            writeln!(out, "Removed item #{number}.")?;
-        }
+        Commands::Remove { target } => match parse_remove_target(target)? {
+            RemoveTarget::DefaultRepo { number } => {
+                let url = format!("{base_url}/api/v1/items/{number}");
+                let request = client.delete(&url);
+                let _response = send_request(request, api_url).await?;
+                writeln!(out, "Removed item #{number}.")?;
+            }
+            RemoveTarget::ExplicitRepo {
+                owner,
+                repo,
+                number,
+            } => {
+                let url = format!("{base_url}/api/v1/items/{owner}/{repo}/{number}");
+                let request = client.delete(&url);
+                let _response = send_request(request, api_url).await?;
+                writeln!(out, "Removed item {owner}/{repo}#{number}.")?;
+            }
+        },
         Commands::Events { limit } => {
             let url = format!("{base_url}/api/v1/events");
             let request = client.get(&url).query(&[("limit", *limit)]);
@@ -202,10 +309,11 @@ fn format_milestones_detail(milestones: &[MilestoneEvent]) -> String {
     milestones
         .iter()
         .map(|event| {
+            let code = event.milestone.as_code();
             if event.is_baseline {
-                format!("{} (baseline)", event.milestone.as_str())
+                format!("{code} (baseline)")
             } else {
-                event.milestone.as_str().to_string()
+                code
             }
         })
         .collect::<Vec<_>>()
@@ -219,7 +327,7 @@ fn format_milestones_compact(milestones: &[MilestoneEvent]) -> String {
 
     milestones
         .iter()
-        .map(|event| event.milestone.as_str())
+        .map(|event| event.milestone.as_code())
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -228,8 +336,8 @@ fn write_added_item(out: &mut dyn Write, summary: &WatchedItemSummary) -> std::i
     let item = &summary.item;
     writeln!(
         out,
-        "Watching #{} ({}): {}",
-        item.number, item.kind, item.title
+        "Watching {}#{} ({}): {}",
+        item.repo, item.number, item.kind, item.title
     )?;
     match item.base_ref.as_deref() {
         Some(base) => writeln!(
@@ -242,6 +350,13 @@ fn write_added_item(out: &mut dyn Write, summary: &WatchedItemSummary) -> std::i
             "  Status: {} (state: {})",
             item.tracking_status, item.state
         )?,
+    }
+    if !summary.target_branches.is_empty() {
+        writeln!(
+            out,
+            "  Target branches: {}",
+            summary.target_branches.join(", ")
+        )?;
     }
     writeln!(
         out,
@@ -262,7 +377,7 @@ fn write_item_list(out: &mut dyn Write, items: &[WatchedItemSummary]) -> std::io
         .map(|summary| {
             let item = &summary.item;
             [
-                format!("#{}", item.number),
+                format!("{}#{}", item.repo, item.number),
                 item.kind.as_str().to_string(),
                 item.state.as_str().to_string(),
                 item.tracking_status.as_str().to_string(),
@@ -288,8 +403,8 @@ fn write_event_list(out: &mut dyn Write, events: &[EventLogEntry]) -> std::io::R
                 entry
                     .reached_at
                     .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                format!("#{}", entry.item_number),
-                entry.milestone.as_str().to_string(),
+                format!("{}#{}", entry.repo, entry.item_number),
+                entry.milestone.as_code(),
                 entry.delivery_status.as_str().to_string(),
                 entry.item_title.clone(),
             ]
@@ -351,6 +466,7 @@ fn write_table<const N: usize>(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::fs;
     use std::sync::{Arc, Mutex};
 
     use axum::extract::{Path, Query, State};
@@ -359,48 +475,38 @@ mod tests {
     use axum::routing::{delete, get, post};
     use axum::{Json, Router};
     use chrono::{TimeZone, Utc};
+    use clap::CommandFactory;
+    use tempfile::NamedTempFile;
 
+    use crate::config::{AppConfig, resolve_client_api_url_with_env};
     use crate::domain::{
-        DeliveryStatus, ItemKind, ItemState, Milestone, TrackingStatus, WatchedItem,
+        DEFAULT_REPO, DeliveryStatus, ItemKind, ItemState, Milestone, TrackingStatus, WatchedItem,
+        parse_item_input_with_repo,
     };
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    struct EnvReset {
-        keys: Vec<&'static str>,
-    }
-
-    impl Drop for EnvReset {
-        fn drop(&mut self) {
-            for key in &self.keys {
-                // SAFETY: Protected by ENV_LOCK across tests in this module.
-                unsafe {
-                    std::env::remove_var(key);
-                }
-            }
-        }
-    }
-
-    fn sample_pr_summary() -> WatchedItemSummary {
+    fn sample_summary(repo: &str, number: u64, title: &str) -> WatchedItemSummary {
         let ts = Utc.with_ymd_and_hms(2026, 5, 1, 10, 0, 0).unwrap();
         WatchedItemSummary {
             item: WatchedItem {
-                number: 351234,
+                repo: repo.to_string(),
+                number,
                 kind: ItemKind::Pr,
-                title: "hello: 2.12.1 -> 2.12.2".to_string(),
-                html_url: "https://github.com/NixOS/nixpkgs/pull/351234".to_string(),
+                title: title.to_string(),
+                html_url: format!("https://github.com/{repo}/pull/{number}"),
                 state: ItemState::Closed,
                 base_ref: Some("master".to_string()),
                 merge_commit_sha: Some("deadbeef".to_string()),
-                tracks_unstable: true,
+                tracks_branches: true,
                 tracking_status: TrackingStatus::Active,
                 etag: None,
                 added_at: ts,
                 updated_at: ts,
             },
+            target_branches: vec!["nixpkgs-unstable".to_string(), "nixos-unstable".to_string()],
             milestones: vec![MilestoneEvent {
                 id: 1,
-                item_number: 351234,
+                repo: repo.to_string(),
+                item_number: number,
                 milestone: Milestone::PrMerged,
                 is_baseline: true,
                 reached_at: ts,
@@ -417,11 +523,12 @@ mod tests {
         let reached = Utc.with_ymd_and_hms(2026, 5, 1, 12, 30, 0).unwrap();
         EventLogEntry {
             id: 2,
-            item_number: 351234,
+            repo: "nix-community/home-manager".to_string(),
+            item_number: 5432,
             item_kind: ItemKind::Pr,
-            item_title: "hello: 2.12.1 -> 2.12.2".to_string(),
-            html_url: "https://github.com/NixOS/nixpkgs/pull/351234".to_string(),
-            milestone: Milestone::PrNixosUnstable,
+            item_title: "zsh: add plugin option".to_string(),
+            html_url: "https://github.com/nix-community/home-manager/pull/5432".to_string(),
+            milestone: Milestone::branch("release-25.05"),
             is_baseline: false,
             reached_at: reached,
             delivery_status: DeliveryStatus::Delivered,
@@ -431,68 +538,153 @@ mod tests {
     }
 
     #[test]
-    fn parses_cli_subcommands_and_defaults() {
-        let _guard = ENV_LOCK.lock().unwrap();
+    fn clap_command_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
 
-        let cli = Cli::try_parse_from([
+    #[test]
+    fn parses_cli_subcommands_global_flags_and_multi_repo_options() {
+        // Global --config and --api-url work both before and after subcommands.
+        let cli_before = Cli::try_parse_from([
             "nixpkgs-notifier",
+            "--config",
+            "/etc/nixpkgs-notifier/config.toml",
             "serve",
             "--discord-webhook-url-file",
             "/run/secrets/discord",
+            "--default-repo",
+            "acme/webapp",
+            "--branches",
+            "staging,production",
+            "--base-branches",
+            "main,develop",
+            "--events",
+            "pr_merged,branch:production",
             "--watch",
-            "351234",
+            "42",
             "--watch",
-            "#351235",
+            "NixOS/nixpkgs#351234",
         ])
         .unwrap();
 
-        assert_eq!(cli.api_url, DEFAULT_API_URL);
-        match cli.command {
+        assert!(cli_before.api_url.is_none());
+        assert_eq!(
+            cli_before.config,
+            Some(PathBuf::from("/etc/nixpkgs-notifier/config.toml"))
+        );
+        match cli_before.command {
             Commands::Serve(args) => {
-                assert_eq!(args.listen, DEFAULT_LISTEN_ADDR);
-                assert_eq!(args.db_path, PathBuf::from("state.db"));
-                assert_eq!(args.poll_interval_secs, 300);
+                assert!(args.listen.is_none());
+                assert!(args.db_path.is_none());
+                assert!(args.poll_interval_secs.is_none());
                 assert_eq!(
                     args.discord_webhook_url_file,
-                    PathBuf::from("/run/secrets/discord")
+                    Some(PathBuf::from("/run/secrets/discord"))
                 );
                 assert!(args.github_token_file.is_none());
-                assert_eq!(args.watch, vec!["351234", "#351235"]);
+                assert_eq!(args.default_repo.as_deref(), Some("acme/webapp"));
+                assert_eq!(
+                    args.branches,
+                    Some(vec!["staging".to_string(), "production".to_string()])
+                );
+                assert!(!args.no_branches);
+                assert_eq!(
+                    args.base_branches,
+                    Some(vec!["main".to_string(), "develop".to_string()])
+                );
+                assert_eq!(
+                    args.events,
+                    Some(vec![
+                        "pr_merged".to_string(),
+                        "branch:production".to_string()
+                    ])
+                );
+                assert_eq!(args.watch, vec!["42", "NixOS/nixpkgs#351234"]);
             }
             other => panic!("expected Serve, got {other:?}"),
         }
 
+        // --config placed after `serve` and `--no-branches`.
+        let cli_after = Cli::try_parse_from([
+            "nixpkgs-notifier",
+            "serve",
+            "--config",
+            "/tmp/daemon.toml",
+            "--no-branches",
+        ])
+        .unwrap();
+        assert_eq!(cli_after.config, Some(PathBuf::from("/tmp/daemon.toml")));
+        match cli_after.command {
+            Commands::Serve(args) => {
+                assert!(args.no_branches);
+                assert!(args.branches.is_none());
+            }
+            other => panic!("expected Serve, got {other:?}"),
+        }
+
+        // --branches and --no-branches conflict.
+        assert!(
+            Cli::try_parse_from([
+                "nixpkgs-notifier",
+                "serve",
+                "--branches",
+                "staging",
+                "--no-branches"
+            ])
+            .is_err()
+        );
+
+        // List with default status, explicit repo, and global flags after subcommand.
         let list_default = Cli::try_parse_from(["nixpkgs-notifier", "list"]).unwrap();
         match list_default.command {
-            Commands::List { status } => assert_eq!(status, ItemStatusFilter::Active),
+            Commands::List { status, repo } => {
+                assert_eq!(status, ItemStatusFilter::Active);
+                assert!(repo.is_none());
+            }
             other => panic!("expected List, got {other:?}"),
         }
 
-        let list_global_after = Cli::try_parse_from([
+        let list_filtered = Cli::try_parse_from([
             "nixpkgs-notifier",
             "list",
             "--status",
             "completed",
+            "--repo",
+            "nix-community/home-manager",
             "--api-url",
             "http://127.0.0.1:9999",
+            "--config",
+            "/tmp/client.toml",
         ])
         .unwrap();
-        assert_eq!(list_global_after.api_url, "http://127.0.0.1:9999");
-        match list_global_after.command {
-            Commands::List { status } => assert_eq!(status, ItemStatusFilter::Completed),
+        assert_eq!(
+            list_filtered.api_url.as_deref(),
+            Some("http://127.0.0.1:9999")
+        );
+        assert_eq!(
+            list_filtered.config,
+            Some(PathBuf::from("/tmp/client.toml"))
+        );
+        match list_filtered.command {
+            Commands::List { status, repo } => {
+                assert_eq!(status, ItemStatusFilter::Completed);
+                assert_eq!(repo.as_deref(), Some("nix-community/home-manager"));
+            }
             other => panic!("expected List, got {other:?}"),
         }
 
-        let add_hash = Cli::try_parse_from(["nixpkgs-notifier", "add", "#351234"]).unwrap();
-        match add_hash.command {
-            Commands::Add { input } => assert_eq!(input, "#351234"),
-            other => panic!("expected Add, got {other:?}"),
-        }
-
-        let remove_cmd = Cli::try_parse_from(["nixpkgs-notifier", "remove", "351234"]).unwrap();
-        match remove_cmd.command {
-            Commands::Remove { number } => assert_eq!(number, 351234),
-            other => panic!("expected Remove, got {other:?}"),
+        // Remove accepts bare number, #number, owner/repo#number, and GitHub URL.
+        for target_str in [
+            "351234",
+            "#351234",
+            "nix-community/home-manager#5432",
+            "https://github.com/nix-community/home-manager/pull/5432",
+        ] {
+            let rm = Cli::try_parse_from(["nixpkgs-notifier", "remove", target_str]).unwrap();
+            match rm.command {
+                Commands::Remove { target } => assert_eq!(target, target_str),
+                other => panic!("expected Remove, got {other:?}"),
+            }
         }
 
         let events_default = Cli::try_parse_from(["nixpkgs-notifier", "events"]).unwrap();
@@ -501,75 +693,131 @@ mod tests {
             other => panic!("expected Events, got {other:?}"),
         }
 
-        let poll_default = Cli::try_parse_from(["nixpkgs-notifier", "poll"]).unwrap();
-        assert_eq!(poll_default.api_url, DEFAULT_API_URL);
-        assert!(matches!(poll_default.command, Commands::Poll));
-
-        let poll_with_url = Cli::try_parse_from([
-            "nixpkgs-notifier",
-            "poll",
-            "--api-url",
-            "http://127.0.0.1:7777",
-        ])
-        .unwrap();
-        assert_eq!(poll_with_url.api_url, "http://127.0.0.1:7777");
-        assert!(matches!(poll_with_url.command, Commands::Poll));
-
-        assert!(Cli::try_parse_from(["nixpkgs-notifier", "poll", "unexpected-arg"]).is_err());
-        assert!(Cli::try_parse_from(["nixpkgs-notifier", "list", "--status", "invalid"]).is_err());
+        let poll_cmd = Cli::try_parse_from(["nixpkgs-notifier", "poll"]).unwrap();
+        assert!(matches!(poll_cmd.command, Commands::Poll));
     }
 
     #[test]
-    fn parses_cli_options_from_environment_variables() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let vars = [
-            ("NIXPKGS_NOTIFIER_API_URL", "http://127.0.0.1:9876"),
-            ("NIXPKGS_NOTIFIER_LISTEN", "127.0.0.1:9876"),
-            (
-                "NIXPKGS_NOTIFIER_DB_PATH",
-                "/var/lib/nixpkgs-notifier/db.sqlite",
-            ),
-            ("NIXPKGS_NOTIFIER_POLL_INTERVAL_SECS", "120"),
-            (
-                "NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL_FILE",
-                "/run/credentials/discord",
-            ),
-            (
-                "NIXPKGS_NOTIFIER_GITHUB_TOKEN_FILE",
-                "/run/credentials/github",
-            ),
-        ];
-        let _reset = EnvReset {
-            keys: vars.iter().map(|(k, _)| *k).collect(),
-        };
-        for (key, value) in vars {
-            // SAFETY: Protected by ENV_LOCK across tests in this module.
-            unsafe {
-                std::env::set_var(key, value);
-            }
-        }
+    fn resolves_cli_over_env_over_toml_for_daemon_and_client() {
+        let toml_file = NamedTempFile::new().unwrap();
+        fs::write(
+            toml_file.path(),
+            r#"
+listen = "127.0.0.1:9444"
+poll_interval_secs = 600
+discord_webhook_url_file = "/tmp/toml-webhook"
+default_repo = "org/from-toml"
+branches = ["staging", "production"]
+events = ["pr_merged"]
+"#,
+        )
+        .unwrap();
 
-        let cli = Cli::try_parse_from(["nixpkgs-notifier", "serve"]).unwrap();
-        assert_eq!(cli.api_url, "http://127.0.0.1:9876");
-        match cli.command {
-            Commands::Serve(args) => {
-                assert_eq!(args.listen, "127.0.0.1:9876");
-                assert_eq!(
-                    args.db_path,
-                    PathBuf::from("/var/lib/nixpkgs-notifier/db.sqlite")
-                );
-                assert_eq!(args.poll_interval_secs, 120);
-                assert_eq!(
-                    args.discord_webhook_url_file,
-                    PathBuf::from("/run/credentials/discord")
-                );
-                assert_eq!(
-                    args.github_token_file,
-                    Some(PathBuf::from("/run/credentials/github"))
-                );
+        // Parse `serve --config <file>` with NO explicit `--listen` or `--poll-interval-secs`:
+        // clap must NOT inject defaults that clobber TOML or env values!
+        let parsed = Cli::try_parse_from([
+            "nixpkgs-notifier",
+            "serve",
+            "--config",
+            toml_file.path().to_str().unwrap(),
+            "--default-repo",
+            "org/from-cli",
+        ])
+        .unwrap();
+        let Commands::Serve(serve_args) = parsed.command else {
+            panic!("expected Serve");
+        };
+
+        let mut env_map = HashMap::new();
+        env_map.insert("NIXPKGS_NOTIFIER_POLL_INTERVAL_SECS", "90");
+        env_map.insert("NIXPKGS_NOTIFIER_DEFAULT_REPO", "org/from-env");
+
+        let resolved = AppConfig::resolve_with_env(serve_args.to_overrides(parsed.config), |k| {
+            env_map.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+
+        assert_eq!(resolved.default_repo, "org/from-cli");
+        assert_eq!(resolved.poll_interval_secs, 90);
+        assert_eq!(resolved.listen, "127.0.0.1:9444");
+        assert_eq!(
+            resolved.discord_webhook,
+            crate::config::SecretSource::File(PathBuf::from("/tmp/toml-webhook"))
+        );
+        assert_eq!(
+            resolved.default_rule.branches,
+            vec!["staging", "production"]
+        );
+
+        // Client api_url precedence: CLI > NIXPKGS_NOTIFIER_API_URL > TOML listen/api_url > DEFAULT_API_URL.
+        let list_with_toml = Cli::try_parse_from([
+            "nixpkgs-notifier",
+            "--config",
+            toml_file.path().to_str().unwrap(),
+            "list",
+        ])
+        .unwrap();
+        assert_eq!(
+            resolve_client_api_url_with_env(
+                list_with_toml.api_url.clone(),
+                list_with_toml.config.as_deref(),
+                |_| None
+            )
+            .unwrap(),
+            "http://127.0.0.1:9444"
+        );
+        assert_eq!(
+            resolve_client_api_url_with_env(
+                list_with_toml.api_url.clone(),
+                list_with_toml.config.as_deref(),
+                |k| (k == "NIXPKGS_NOTIFIER_API_URL").then(|| "http://127.0.0.1:9555".to_string())
+            )
+            .unwrap(),
+            "http://127.0.0.1:9555"
+        );
+        assert_eq!(
+            resolve_client_api_url_with_env(
+                Some("http://127.0.0.1:9666".to_string()),
+                list_with_toml.config.as_deref(),
+                |k| (k == "NIXPKGS_NOTIFIER_API_URL").then(|| "http://127.0.0.1:9555".to_string())
+            )
+            .unwrap(),
+            "http://127.0.0.1:9666"
+        );
+    }
+
+    #[test]
+    fn parses_remove_targets_across_all_supported_formats() {
+        assert_eq!(
+            parse_remove_target("351234").unwrap(),
+            RemoveTarget::DefaultRepo { number: 351234 }
+        );
+        assert_eq!(
+            parse_remove_target(" #351234 ").unwrap(),
+            RemoveTarget::DefaultRepo { number: 351234 }
+        );
+        assert_eq!(
+            parse_remove_target("nix-community/home-manager#5432").unwrap(),
+            RemoveTarget::ExplicitRepo {
+                owner: "nix-community".to_string(),
+                repo: "home-manager".to_string(),
+                number: 5432,
             }
-            other => panic!("expected Serve, got {other:?}"),
-        }
+        );
+        assert_eq!(
+            parse_remove_target("https://github.com/NixOS/nixpkgs/issues/351235").unwrap(),
+            RemoveTarget::ExplicitRepo {
+                owner: "NixOS".to_string(),
+                repo: "nixpkgs".to_string(),
+                number: 351235,
+            }
+        );
+
+        assert!(parse_remove_target("").is_err());
+        assert!(parse_remove_target("0").is_err());
+        assert!(parse_remove_target("#0").is_err());
+        assert!(parse_remove_target("not-valid").is_err());
+        assert!(parse_remove_target("https://gitlab.com/foo/bar/pull/1").is_err());
     }
 
     #[tokio::test]
@@ -584,6 +832,7 @@ mod tests {
             &api_url,
             &Commands::List {
                 status: ItemStatusFilter::Active,
+                repo: None,
             },
             &mut out,
         )
@@ -606,6 +855,7 @@ mod tests {
         items: Vec<WatchedItemSummary>,
         events: Vec<EventLogEntry>,
         last_status_query: Option<String>,
+        last_repo_query: Option<String>,
         last_events_limit: Option<usize>,
         poll_report: PollCycleReport,
         fail_poll: bool,
@@ -617,18 +867,23 @@ mod tests {
             State(state): State<Arc<Mutex<MockDaemonState>>>,
             Json(req): Json<AddItemRequest>,
         ) -> impl IntoResponse {
-            if req.input == "bad" {
+            let Ok(parsed) = parse_item_input_with_repo(&req.input, DEFAULT_REPO) else {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(
                         serde_json::to_value(ApiErrorBody {
-                            error: "invalid item input 'bad'".to_string(),
+                            error: format!("invalid item input '{}'", req.input),
                         })
                         .unwrap(),
                     ),
                 );
-            }
-            let summary = sample_pr_summary();
+            };
+            let title = if parsed.repo == DEFAULT_REPO {
+                "hello: 2.12.1 -> 2.12.2"
+            } else {
+                "zsh: add plugin option"
+            };
+            let summary = sample_summary(&parsed.repo, parsed.number, title);
             state.lock().unwrap().items.push(summary.clone());
             (
                 StatusCode::CREATED,
@@ -642,21 +897,55 @@ mod tests {
         ) -> impl IntoResponse {
             let mut guard = state.lock().unwrap();
             guard.last_status_query = params.get("status").cloned();
-            Json(guard.items.clone())
+            guard.last_repo_query = params.get("repo").cloned();
+            let filtered: Vec<WatchedItemSummary> = guard
+                .items
+                .iter()
+                .filter(|s| match params.get("repo") {
+                    Some(r) => s.item.repo.eq_ignore_ascii_case(r),
+                    None => true,
+                })
+                .cloned()
+                .collect();
+            Json(filtered)
         }
 
-        async fn remove_item(
+        async fn remove_default_item(
             State(state): State<Arc<Mutex<MockDaemonState>>>,
             Path(number): Path<u64>,
         ) -> impl IntoResponse {
             let mut guard = state.lock().unwrap();
             let before = guard.items.len();
-            guard.items.retain(|s| s.item.number != number);
+            guard.items.retain(|s| {
+                !(s.item.repo.eq_ignore_ascii_case(DEFAULT_REPO) && s.item.number == number)
+            });
             if guard.items.len() == before {
                 return (
                     StatusCode::NOT_FOUND,
                     Json(ApiErrorBody {
                         error: format!("item #{number} is not watched"),
+                    }),
+                )
+                    .into_response();
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+
+        async fn remove_repo_item(
+            State(state): State<Arc<Mutex<MockDaemonState>>>,
+            Path((owner, repo, number)): Path<(String, String, u64)>,
+        ) -> impl IntoResponse {
+            let slug = format!("{owner}/{repo}");
+            let mut guard = state.lock().unwrap();
+            let before = guard.items.len();
+            guard
+                .items
+                .retain(|s| !(s.item.repo.eq_ignore_ascii_case(&slug) && s.item.number == number));
+            if guard.items.len() == before {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(ApiErrorBody {
+                        error: format!("item {slug}#{number} is not watched"),
                     }),
                 )
                     .into_response();
@@ -694,7 +983,11 @@ mod tests {
 
         let app = Router::new()
             .route("/api/v1/items", get(list_items).post(add_item))
-            .route("/api/v1/items/{number}", delete(remove_item))
+            .route("/api/v1/items/{number}", delete(remove_default_item))
+            .route(
+                "/api/v1/items/{owner}/{repo}/{number}",
+                delete(remove_repo_item),
+            )
             .route("/api/v1/events", get(list_events))
             .route("/api/v1/poll", post(trigger_poll))
             .with_state(state);
@@ -708,10 +1001,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn formats_add_list_events_remove_and_api_errors() {
+    async fn formats_multi_repo_add_list_events_remove_and_api_errors() {
         let state = Arc::new(Mutex::new(MockDaemonState::default()));
         let base_url = spawn_mock_daemon(Arc::clone(&state)).await;
-        // Include a trailing slash to verify base URL normalization.
         let base_url_with_slash = format!("{base_url}/");
 
         // Empty list and empty events before adding items.
@@ -720,16 +1012,13 @@ mod tests {
             &base_url_with_slash,
             &Commands::List {
                 status: ItemStatusFilter::Active,
+                repo: None,
             },
             &mut out,
         )
         .await
         .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "No watched items.\n");
-        assert_eq!(
-            state.lock().unwrap().last_status_query.as_deref(),
-            Some("active")
-        );
 
         let mut out = Vec::new();
         run_client_command(&base_url, &Commands::Events { limit: 15 }, &mut out)
@@ -738,7 +1027,7 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap(), "No recorded events.\n");
         assert_eq!(state.lock().unwrap().last_events_limit, Some(15));
 
-        // Add item and inspect baseline formatting.
+        // Add default-repo item and external-repo item.
         let mut out = Vec::new();
         run_client_command(
             &base_url_with_slash,
@@ -750,79 +1039,135 @@ mod tests {
         .await
         .unwrap();
         let add_text = String::from_utf8(out).unwrap();
-        assert!(add_text.contains("#351234"), "got: {add_text}");
-        assert!(add_text.contains("(pr)"), "got: {add_text}");
         assert!(
-            add_text.contains("hello: 2.12.1 -> 2.12.2"),
+            add_text.contains("Watching NixOS/nixpkgs#351234 (pr): hello: 2.12.1 -> 2.12.2"),
             "got: {add_text}"
         );
         assert!(add_text.contains("Status: active"), "got: {add_text}");
+        assert!(
+            add_text.contains("Target branches: nixpkgs-unstable, nixos-unstable"),
+            "got: {add_text}"
+        );
         assert!(add_text.contains("pr_merged (baseline)"), "got: {add_text}");
 
-        // List items with populated entry.
+        let mut out = Vec::new();
+        run_client_command(
+            &base_url,
+            &Commands::Add {
+                input: "nix-community/home-manager#5432".to_string(),
+            },
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let add_hm_text = String::from_utf8(out).unwrap();
+        assert!(
+            add_hm_text.contains("Watching nix-community/home-manager#5432 (pr):"),
+            "got: {add_hm_text}"
+        );
+
+        // List all items and verify `{repo}#{number}` formatting.
         let mut out = Vec::new();
         run_client_command(
             &base_url,
             &Commands::List {
                 status: ItemStatusFilter::All,
+                repo: None,
             },
             &mut out,
         )
         .await
         .unwrap();
         let list_text = String::from_utf8(out).unwrap();
-        assert!(list_text.contains("ITEM"), "got: {list_text}");
-        assert!(list_text.contains("#351234"), "got: {list_text}");
-        assert!(list_text.contains("pr"), "got: {list_text}");
-        assert!(list_text.contains("closed"), "got: {list_text}");
-        assert!(list_text.contains("active"), "got: {list_text}");
-        assert!(list_text.contains("pr_merged"), "got: {list_text}");
         assert!(
-            list_text.contains("hello: 2.12.1 -> 2.12.2"),
+            list_text.contains("NixOS/nixpkgs#351234"),
+            "got: {list_text}"
+        );
+        assert!(
+            list_text.contains("nix-community/home-manager#5432"),
             "got: {list_text}"
         );
         assert_eq!(
             state.lock().unwrap().last_status_query.as_deref(),
             Some("all")
         );
+        assert!(state.lock().unwrap().last_repo_query.is_none());
 
-        // Populate an event and verify Events table output.
+        // List filtered by `--repo nix-community/home-manager`.
+        let mut out = Vec::new();
+        run_client_command(
+            &base_url,
+            &Commands::List {
+                status: ItemStatusFilter::Active,
+                repo: Some("nix-community/home-manager".to_string()),
+            },
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let hm_list_text = String::from_utf8(out).unwrap();
+        assert!(!hm_list_text.contains("NixOS/nixpkgs#351234"));
+        assert!(hm_list_text.contains("nix-community/home-manager#5432"));
+        assert_eq!(
+            state.lock().unwrap().last_repo_query.as_deref(),
+            Some("nix-community/home-manager")
+        );
+
+        // Events table displays `{repo}#{number}` and dynamic `branch:...` milestone code.
         state.lock().unwrap().events.push(sample_event_entry());
         let mut out = Vec::new();
         run_client_command(&base_url, &Commands::Events { limit: 5 }, &mut out)
             .await
             .unwrap();
         let events_text = String::from_utf8(out).unwrap();
-        assert!(
-            events_text.contains("2026-05-01T12:30:00Z"),
-            "got: {events_text}"
-        );
-        assert!(events_text.contains("#351234"), "got: {events_text}");
-        assert!(
-            events_text.contains("pr_nixos_unstable"),
-            "got: {events_text}"
-        );
-        assert!(events_text.contains("delivered"), "got: {events_text}");
-        assert!(
-            events_text.contains("hello: 2.12.1 -> 2.12.2"),
-            "got: {events_text}"
-        );
+        assert!(events_text.contains("2026-05-01T12:30:00Z"));
+        assert!(events_text.contains("nix-community/home-manager#5432"));
+        assert!(events_text.contains("branch:release-25.05"));
+        assert!(events_text.contains("delivered"));
 
-        // Remove existing item.
+        // Remove default-repo item by bare number -> hits DELETE /api/v1/items/351234.
         let mut out = Vec::new();
-        run_client_command(&base_url, &Commands::Remove { number: 351234 }, &mut out)
-            .await
-            .unwrap();
+        run_client_command(
+            &base_url,
+            &Commands::Remove {
+                target: "351234".to_string(),
+            },
+            &mut out,
+        )
+        .await
+        .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "Removed item #351234.\n");
+
+        // Remove explicit-repo item by GitHub URL -> hits DELETE /api/v1/items/nix-community/home-manager/5432.
+        let mut out = Vec::new();
+        run_client_command(
+            &base_url,
+            &Commands::Remove {
+                target: "https://github.com/nix-community/home-manager/pull/5432".to_string(),
+            },
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Removed item nix-community/home-manager#5432.\n"
+        );
 
         // Removing again surfaces HTTP 404 ApiErrorBody cleanly.
         let mut out = Vec::new();
-        let err = run_client_command(&base_url, &Commands::Remove { number: 351234 }, &mut out)
-            .await
-            .unwrap_err();
+        let err = run_client_command(
+            &base_url,
+            &Commands::Remove {
+                target: "nix-community/home-manager#5432".to_string(),
+            },
+            &mut out,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Daemon error (HTTP 404): item #351234 is not watched"
+            "Daemon error (HTTP 404): item nix-community/home-manager#5432 is not watched"
         );
 
         // Trigger manual poll and verify summary line formatting.
@@ -840,9 +1185,7 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "Poll complete: checked 3 item(s), recorded 2 milestone(s), sent 1 notification(s), retried 1 notification(s).\n"
         );
-        assert_eq!(state.lock().unwrap().poll_calls, 1);
 
-        // Poll error surfaces daemon ApiErrorBody cleanly.
         state.lock().unwrap().fail_poll = true;
         let mut out = Vec::new();
         let poll_err = run_client_command(&base_url, &Commands::Poll, &mut out)

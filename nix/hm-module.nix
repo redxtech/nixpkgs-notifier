@@ -12,28 +12,31 @@ let
     inherit lib defaultPackage;
   };
 
+  effectiveConfigFile =
+    if cfg.configFile != null then cfg.configFile else shared.mkGeneratedConfigFile pkgs cfg;
+
   stateDir = "${config.xdg.stateHome}/nixpkgs-notifier";
 
   serveArgs =
     [
       "serve"
+      "--config"
+      "${effectiveConfigFile}"
       "--listen"
       cfg.listenAddress
       "--db-path"
       "${stateDir}/state.db"
       "--poll-interval-secs"
       (toString cfg.pollInterval)
+    ]
+    ++ lib.optionals (cfg.discordWebhookUrlFile != null) [
       "--discord-webhook-url-file"
       cfg.discordWebhookUrlFile
     ]
     ++ lib.optionals (cfg.githubTokenFile != null) [
       "--github-token-file"
       cfg.githubTokenFile
-    ]
-    ++ lib.concatMap (item: [
-      "--watch"
-      (toString item)
-    ]) cfg.watch;
+    ];
 
   startScript = pkgs.writeShellScript "nixpkgs-notifier-user-start" ''
     ${pkgs.coreutils}/bin/mkdir -p ${lib.escapeShellArg stateDir}

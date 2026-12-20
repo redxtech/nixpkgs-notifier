@@ -1,7 +1,6 @@
-use crate::domain::{
-    AddItemRequest, ApiErrorBody, EventLogEntry, ItemService, ItemStatusFilter, PollCycleReport,
-    ServiceError, WatchedItemSummary,
-};
+use std::str::FromStr;
+use std::sync::Arc;
+
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -9,8 +8,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use std::str::FromStr;
-use std::sync::Arc;
+
+use crate::domain::{
+    AddItemRequest, ApiErrorBody, EventLogEntry, ItemService, ItemStatusFilter, PollCycleReport,
+    PublicConfigResponse, ServiceError, WatchedItemSummary, validate_repo_slug,
+};
 
 const DEFAULT_EVENTS_LIMIT: usize = 50;
 const MIN_EVENTS_LIMIT: usize = 1;
@@ -24,6 +26,7 @@ pub struct HealthResponse {
 #[derive(Debug, Default, Deserialize)]
 struct ListItemsQuery {
     status: Option<String>,
+    repo: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -110,8 +113,13 @@ impl IntoResponse for ApiError {
 pub fn build_router(service: Arc<dyn ItemService>) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/config", get(get_config))
         .route("/api/v1/items", post(add_item).get(list_items))
-        .route("/api/v1/items/{number}", delete(remove_item))
+        .route("/api/v1/items/{number}", delete(remove_default_item))
+        .route(
+            "/api/v1/items/{owner}/{repo}/{number}",
+            delete(remove_repo_item),
+        )
         .route("/api/v1/events", get(list_events))
         .route("/api/v1/poll", post(trigger_poll))
         .with_state(service)
@@ -132,6 +140,7 @@ pub async fn seed_configured_items(service: &dyn ItemService, watch_inputs: &[St
                 seeded += 1;
                 tracing::info!(
                     input = %input,
+                    repo = %outcome.summary.item.repo,
                     number = outcome.summary.item.number,
                     kind = %outcome.summary.item.kind,
                     created = outcome.created,
@@ -156,6 +165,10 @@ async fn health() -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok".to_string(),
     })
+}
+
+async fn get_config(State(service): State<Arc<dyn ItemService>>) -> Json<PublicConfigResponse> {
+    Json(service.public_config())
 }
 
 async fn add_item(
@@ -185,21 +198,45 @@ async fn list_items(
             ))
         })?,
     };
-    let items = service.list_items(filter).await?;
+    let repo = match query.repo {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => {
+            Some(validate_repo_slug(&raw).map_err(|err| ApiError::bad_request(err.to_string()))?)
+        }
+    };
+    let items = service.list_items(filter, repo.as_deref()).await?;
     Ok(Json(items))
 }
 
-async fn remove_item(
+async fn remove_default_item(
     State(service): State<Arc<dyn ItemService>>,
     number: Result<Path<u64>, PathRejection>,
 ) -> Result<StatusCode, ApiError> {
     let Path(number) = number?;
-    let removed = service.remove_item(number).await?;
+    let removed = service.remove_item(None, number).await?;
     if removed {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::not_found(format!(
             "item #{number} is not watched"
+        )))
+    }
+}
+
+async fn remove_repo_item(
+    State(service): State<Arc<dyn ItemService>>,
+    path: Result<Path<(String, String, u64)>, PathRejection>,
+) -> Result<StatusCode, ApiError> {
+    let Path((owner, repo_name, number)) = path?;
+    let slug = validate_repo_slug(&format!("{owner}/{repo_name}"))
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    let removed = service.remove_item(Some(&slug), number).await?;
+    if removed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found(format!(
+            "item {slug}#{number} is not watched"
         )))
     }
 }
@@ -227,18 +264,21 @@ async fn trigger_poll(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{
-        DeliveryStatus, ItemKind, ItemState, Milestone, MilestoneEvent, RegisterOutcome,
-        TrackingStatus, WatchedItem, parse_item_input,
-    };
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Mutex;
+
     use async_trait::async_trait;
     use axum::body::{Body, Bytes};
     use axum::http::{Method, Request, header};
     use chrono::{TimeZone, Utc};
     use http_body_util::BodyExt;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
     use tower::ServiceExt;
+
+    use crate::domain::{
+        DEFAULT_REPO, DeliveryStatus, ItemKind, ItemState, Milestone, MilestoneEvent,
+        PublicRepoRule, RegisterOutcome, TrackingStatus, WatchedItem, is_nixpkgs_repo,
+        parse_item_input_with_repo,
+    };
 
     #[derive(Debug, Clone)]
     enum SimulatedError {
@@ -247,15 +287,64 @@ mod tests {
         Internal,
     }
 
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct MockState {
+        default_repo: String,
+        public_config: PublicConfigResponse,
         items: Vec<WatchedItemSummary>,
         events: Vec<EventLogEntry>,
         simulated_errors: HashMap<u64, SimulatedError>,
         last_events_limit: Option<usize>,
+        last_list_repo: Option<Option<String>>,
         poll_report: PollCycleReport,
         simulated_poll_error: Option<SimulatedError>,
         poll_calls: usize,
+    }
+
+    impl Default for MockState {
+        fn default() -> Self {
+            let mut repos = BTreeMap::new();
+            repos.insert(
+                "nix-community/home-manager".to_string(),
+                PublicRepoRule {
+                    branches: vec!["release-25.05".to_string()],
+                    base_branches: vec!["master".to_string()],
+                    events: vec!["pr_merged".to_string(), "pr_branch".to_string()],
+                },
+            );
+            Self {
+                default_repo: DEFAULT_REPO.to_string(),
+                public_config: PublicConfigResponse {
+                    default_repo: DEFAULT_REPO.to_string(),
+                    default_rule: PublicRepoRule {
+                        branches: vec![
+                            "nixpkgs-unstable".to_string(),
+                            "nixos-unstable".to_string(),
+                        ],
+                        base_branches: vec![
+                            "master".to_string(),
+                            "staging".to_string(),
+                            "staging-next".to_string(),
+                        ],
+                        events: vec![
+                            "pr_merged".to_string(),
+                            "pr_branch".to_string(),
+                            "pr_closed".to_string(),
+                            "issue_closed".to_string(),
+                        ],
+                    },
+                    repos,
+                },
+                items: Vec::new(),
+                events: Vec::new(),
+                simulated_errors: HashMap::new(),
+                last_events_limit: None,
+                last_list_repo: None,
+                poll_report: PollCycleReport::default(),
+                simulated_poll_error: None,
+                poll_calls: 0,
+            }
+        }
     }
 
     #[derive(Debug, Default)]
@@ -288,6 +377,10 @@ mod tests {
             self.state.lock().unwrap().last_events_limit
         }
 
+        fn last_list_repo(&self) -> Option<Option<String>> {
+            self.state.lock().unwrap().last_list_repo.clone()
+        }
+
         fn set_poll_report(&self, report: PollCycleReport) {
             self.state.lock().unwrap().poll_report = report;
         }
@@ -305,23 +398,31 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 5, 1, 12, 0, 0).unwrap()
     }
 
-    fn make_summary(
+    fn make_repo_summary(
+        repo: &str,
         number: u64,
         kind: ItemKind,
         tracking_status: TrackingStatus,
     ) -> WatchedItemSummary {
         let now = fixed_timestamp();
         let html_url = match kind {
-            ItemKind::Pr => format!("https://github.com/NixOS/nixpkgs/pull/{number}"),
-            ItemKind::Issue => format!("https://github.com/NixOS/nixpkgs/issues/{number}"),
+            ItemKind::Pr => format!("https://github.com/{repo}/pull/{number}"),
+            ItemKind::Issue => format!("https://github.com/{repo}/issues/{number}"),
         };
         let state = match tracking_status {
             TrackingStatus::Active => ItemState::Open,
             TrackingStatus::Completed => ItemState::Closed,
         };
+        let tracks_branches = kind == ItemKind::Pr && is_nixpkgs_repo(repo);
+        let target_branches = if tracks_branches {
+            vec!["nixpkgs-unstable".to_string(), "nixos-unstable".to_string()]
+        } else {
+            Vec::new()
+        };
         let milestones = if tracking_status == TrackingStatus::Completed {
             vec![MilestoneEvent {
                 id: 1,
+                repo: repo.to_string(),
                 item_number: number,
                 milestone: Milestone::IssueClosed,
                 is_baseline: true,
@@ -338,31 +439,42 @@ mod tests {
 
         WatchedItemSummary {
             item: WatchedItem {
+                repo: repo.to_string(),
                 number,
                 kind,
-                title: format!("nixpkgs item #{number}"),
+                title: format!("{repo} item #{number}"),
                 html_url,
                 state,
                 base_ref: (kind == ItemKind::Pr).then(|| "master".to_string()),
                 merge_commit_sha: None,
-                tracks_unstable: kind == ItemKind::Pr,
+                tracks_branches,
                 tracking_status,
                 etag: Some(format!("\"etag-{number}\"")),
                 added_at: now,
                 updated_at: now,
             },
+            target_branches,
             milestones,
         }
     }
 
-    fn make_event(id: i64, item_number: u64, milestone: Milestone) -> EventLogEntry {
+    fn make_summary(
+        number: u64,
+        kind: ItemKind,
+        tracking_status: TrackingStatus,
+    ) -> WatchedItemSummary {
+        make_repo_summary(DEFAULT_REPO, number, kind, tracking_status)
+    }
+
+    fn make_event(id: i64, repo: &str, item_number: u64, milestone: Milestone) -> EventLogEntry {
         let now = fixed_timestamp();
         EventLogEntry {
             id,
+            repo: repo.to_string(),
             item_number,
             item_kind: ItemKind::Pr,
-            item_title: format!("nixpkgs item #{item_number}"),
-            html_url: format!("https://github.com/NixOS/nixpkgs/pull/{item_number}"),
+            item_title: format!("{repo} item #{item_number}"),
+            html_url: format!("https://github.com/{repo}/pull/{item_number}"),
             milestone,
             is_baseline: false,
             reached_at: now,
@@ -375,15 +487,15 @@ mod tests {
     #[async_trait]
     impl ItemService for MockItemService {
         async fn register_item(&self, input: &str) -> Result<RegisterOutcome, ServiceError> {
-            let parsed =
-                parse_item_input(input).map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
-
             let mut guard = self.state.lock().unwrap();
+            let parsed = parse_item_input_with_repo(input, &guard.default_repo)
+                .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
+
             if let Some(sim) = guard.simulated_errors.get(&parsed.number) {
                 return match sim {
                     SimulatedError::NotFound => Err(ServiceError::NotFound(format!(
-                        "NixOS/nixpkgs item #{} was not found",
-                        parsed.number
+                        "{} item #{} was not found",
+                        parsed.repo, parsed.number
                     ))),
                     SimulatedError::Upstream => {
                         Err(ServiceError::Upstream("HTTP 503 from GitHub".to_string()))
@@ -397,7 +509,9 @@ mod tests {
             if let Some(existing) = guard
                 .items
                 .iter()
-                .find(|s| s.item.number == parsed.number)
+                .find(|s| {
+                    s.item.repo.eq_ignore_ascii_case(&parsed.repo) && s.item.number == parsed.number
+                })
                 .cloned()
             {
                 return Ok(RegisterOutcome {
@@ -407,7 +521,8 @@ mod tests {
             }
 
             let kind = parsed.url_kind_hint.unwrap_or(ItemKind::Pr);
-            let summary = make_summary(parsed.number, kind, TrackingStatus::Active);
+            let summary =
+                make_repo_summary(&parsed.repo, parsed.number, kind, TrackingStatus::Active);
             guard.items.push(summary.clone());
             Ok(RegisterOutcome {
                 summary,
@@ -418,8 +533,10 @@ mod tests {
         async fn list_items(
             &self,
             filter: ItemStatusFilter,
+            repo: Option<&str>,
         ) -> Result<Vec<WatchedItemSummary>, ServiceError> {
-            let guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock().unwrap();
+            guard.last_list_repo = Some(repo.map(ToString::to_string));
             let filtered = guard
                 .items
                 .iter()
@@ -430,18 +547,25 @@ mod tests {
                     }
                     ItemStatusFilter::All => true,
                 })
+                .filter(|s| match repo {
+                    Some(slug) => s.item.repo.eq_ignore_ascii_case(slug),
+                    None => true,
+                })
                 .cloned()
                 .collect();
             Ok(filtered)
         }
 
-        async fn remove_item(&self, number: u64) -> Result<bool, ServiceError> {
+        async fn remove_item(&self, repo: Option<&str>, number: u64) -> Result<bool, ServiceError> {
             let mut guard = self.state.lock().unwrap();
             if let Some(SimulatedError::Internal) = guard.simulated_errors.get(&number) {
                 return Err(ServiceError::Internal("database failure".to_string()));
             }
+            let target_repo = repo.unwrap_or(&guard.default_repo).to_string();
             let before = guard.items.len();
-            guard.items.retain(|s| s.item.number != number);
+            guard.items.retain(|s| {
+                !(s.item.repo.eq_ignore_ascii_case(&target_repo) && s.item.number == number)
+            });
             Ok(guard.items.len() != before)
         }
 
@@ -469,6 +593,10 @@ mod tests {
             }
             Ok(guard.poll_report.clone())
         }
+
+        fn public_config(&self) -> PublicConfigResponse {
+            self.state.lock().unwrap().public_config.clone()
+        }
     }
 
     async fn send_request(
@@ -493,7 +621,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_endpoint_returns_ok_json() {
+    async fn health_and_web_endpoints_are_served() {
         let service = Arc::new(MockItemService::new());
         let router = build_router(service);
 
@@ -501,10 +629,43 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value, serde_json::json!({ "status": "ok" }));
+
+        let (web_status, web_body) = send_request(&router, Method::GET, "/", None).await;
+        assert_eq!(web_status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&web_body).contains("<!DOCTYPE html>"));
     }
 
     #[tokio::test]
-    async fn post_items_returns_201_on_create_and_200_when_already_watched() {
+    async fn config_endpoint_returns_public_config_without_secret_fields() {
+        let service = Arc::new(MockItemService::new());
+        let router = build_router(service);
+
+        let (status, body) = send_request(&router, Method::GET, "/api/v1/config", None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let raw_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(raw_json.get("discord_webhook_url").is_none());
+        assert!(raw_json.get("discord_webhook_url_file").is_none());
+        assert!(raw_json.get("github_token").is_none());
+        assert!(raw_json.get("github_token_file").is_none());
+        assert!(raw_json.get("db_path").is_none());
+
+        let decoded: PublicConfigResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(decoded.default_repo, "NixOS/nixpkgs");
+        assert_eq!(
+            decoded.default_rule.branches,
+            vec!["nixpkgs-unstable", "nixos-unstable"]
+        );
+        assert_eq!(
+            decoded.default_rule.events,
+            vec!["pr_merged", "pr_branch", "pr_closed", "issue_closed"]
+        );
+        let hm = decoded.repos.get("nix-community/home-manager").unwrap();
+        assert_eq!(hm.branches, vec!["release-25.05"]);
+    }
+
+    #[tokio::test]
+    async fn post_items_supports_multi_repo_inputs_and_idempotency() {
         let service = Arc::new(MockItemService::new());
         let router = build_router(service);
 
@@ -517,10 +678,12 @@ mod tests {
         .await;
         assert_eq!(status_first, StatusCode::CREATED);
         let created: WatchedItemSummary = serde_json::from_slice(&body_first).unwrap();
+        assert_eq!(created.item.repo, "NixOS/nixpkgs");
         assert_eq!(created.item.number, 351234);
         assert_eq!(created.item.kind, ItemKind::Pr);
         assert_eq!(created.item.tracking_status, TrackingStatus::Active);
 
+        // Re-registering via `#number` hits default_repo and returns 200 OK.
         let (status_second, body_second) = send_request(
             &router,
             Method::POST,
@@ -532,11 +695,24 @@ mod tests {
         let existing: WatchedItemSummary = serde_json::from_slice(&body_second).unwrap();
         assert_eq!(existing, created);
 
+        // Registering the same number in a different repo creates a separate item (201 Created).
+        let (status_other_repo, body_other_repo) = send_request(
+            &router,
+            Method::POST,
+            "/api/v1/items",
+            Some(r#"{"input":"nix-community/home-manager#351234"}"#),
+        )
+        .await;
+        assert_eq!(status_other_repo, StatusCode::CREATED);
+        let other: WatchedItemSummary = serde_json::from_slice(&body_other_repo).unwrap();
+        assert_eq!(other.item.repo, "nix-community/home-manager");
+        assert_eq!(other.item.number, 351234);
+
         let (list_status, list_body) =
             send_request(&router, Method::GET, "/api/v1/items", None).await;
         assert_eq!(list_status, StatusCode::OK);
         let listed: Vec<WatchedItemSummary> = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(listed.len(), 1);
+        assert_eq!(listed.len(), 2);
     }
 
     #[tokio::test]
@@ -551,7 +727,7 @@ mod tests {
             &router,
             Method::POST,
             "/api/v1/items",
-            Some(r#"{"input":"https://github.com/NixOS/nix/pull/42"}"#),
+            Some(r#"{"input":"https://gitlab.com/NixOS/nix/pull/42"}"#),
         )
         .await;
         assert_eq!(status_invalid, StatusCode::BAD_REQUEST);
@@ -599,7 +775,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_items_filters_by_status_and_rejects_invalid_filter() {
+    async fn get_items_filters_by_status_and_repo_and_rejects_invalid_queries() {
         let service = Arc::new(MockItemService::new());
         service.insert_item(make_summary(351234, ItemKind::Pr, TrackingStatus::Active));
         service.insert_item(make_summary(
@@ -607,22 +783,60 @@ mod tests {
             ItemKind::Issue,
             TrackingStatus::Completed,
         ));
-        let router = build_router(service);
+        service.insert_item(make_repo_summary(
+            "nix-community/home-manager",
+            5432,
+            ItemKind::Pr,
+            TrackingStatus::Active,
+        ));
+        let router = build_router(service.clone());
 
-        // Default status is active.
+        // Default status is active across all repositories.
         let (status_default, body_default) =
             send_request(&router, Method::GET, "/api/v1/items", None).await;
         assert_eq!(status_default, StatusCode::OK);
         let default_items: Vec<WatchedItemSummary> = serde_json::from_slice(&body_default).unwrap();
-        assert_eq!(default_items.len(), 1);
-        assert_eq!(default_items[0].item.number, 351234);
+        assert_eq!(default_items.len(), 2);
+        assert_eq!(service.last_list_repo(), Some(None));
 
-        // Explicit active filter.
-        let (status_active, body_active) =
-            send_request(&router, Method::GET, "/api/v1/items?status=active", None).await;
-        assert_eq!(status_active, StatusCode::OK);
-        let active_items: Vec<WatchedItemSummary> = serde_json::from_slice(&body_active).unwrap();
-        assert_eq!(active_items, default_items);
+        // Empty repo parameter behaves like omitted repo filter.
+        let (status_empty_repo, body_empty_repo) =
+            send_request(&router, Method::GET, "/api/v1/items?repo=", None).await;
+        assert_eq!(status_empty_repo, StatusCode::OK);
+        let empty_repo_items: Vec<WatchedItemSummary> =
+            serde_json::from_slice(&body_empty_repo).unwrap();
+        assert_eq!(empty_repo_items.len(), 2);
+        assert_eq!(service.last_list_repo(), Some(None));
+
+        // Filter by explicit repo.
+        let (status_hm, body_hm) = send_request(
+            &router,
+            Method::GET,
+            "/api/v1/items?repo=nix-community/home-manager",
+            None,
+        )
+        .await;
+        assert_eq!(status_hm, StatusCode::OK);
+        let hm_items: Vec<WatchedItemSummary> = serde_json::from_slice(&body_hm).unwrap();
+        assert_eq!(hm_items.len(), 1);
+        assert_eq!(hm_items[0].item.repo, "nix-community/home-manager");
+        assert_eq!(hm_items[0].item.number, 5432);
+        assert_eq!(
+            service.last_list_repo(),
+            Some(Some("nix-community/home-manager".to_string()))
+        );
+
+        // Combine status=all and repo=NixOS/nixpkgs.
+        let (status_nx, body_nx) = send_request(
+            &router,
+            Method::GET,
+            "/api/v1/items?status=all&repo=NixOS/nixpkgs",
+            None,
+        )
+        .await;
+        assert_eq!(status_nx, StatusCode::OK);
+        let nx_items: Vec<WatchedItemSummary> = serde_json::from_slice(&body_nx).unwrap();
+        assert_eq!(nx_items.len(), 2);
 
         // Completed filter.
         let (status_completed, body_completed) =
@@ -633,27 +847,40 @@ mod tests {
         assert_eq!(completed_items.len(), 1);
         assert_eq!(completed_items[0].item.number, 351235);
 
-        // All filter.
-        let (status_all, body_all) =
-            send_request(&router, Method::GET, "/api/v1/items?status=all", None).await;
-        assert_eq!(status_all, StatusCode::OK);
-        let all_items: Vec<WatchedItemSummary> = serde_json::from_slice(&body_all).unwrap();
-        assert_eq!(all_items.len(), 2);
-
-        // Invalid filter returns HTTP 400 JSON error.
+        // Invalid status filter returns HTTP 400 JSON error.
         let (status_bad, body_bad) =
             send_request(&router, Method::GET, "/api/v1/items?status=archived", None).await;
         assert_eq!(status_bad, StatusCode::BAD_REQUEST);
         let err_bad: ApiErrorBody = serde_json::from_slice(&body_bad).unwrap();
         assert!(err_bad.error.contains("archived"));
+
+        // Invalid repo slug returns HTTP 400 JSON error.
+        let (status_bad_repo, body_bad_repo) =
+            send_request(&router, Method::GET, "/api/v1/items?repo=not-a-slug", None).await;
+        assert_eq!(status_bad_repo, StatusCode::BAD_REQUEST);
+        let err_bad_repo: ApiErrorBody = serde_json::from_slice(&body_bad_repo).unwrap();
+        assert!(err_bad_repo.error.contains("invalid repository slug"));
     }
 
     #[tokio::test]
-    async fn delete_item_returns_204_when_present_and_404_when_missing() {
+    async fn delete_item_supports_default_repo_and_explicit_repo_routes() {
         let service = Arc::new(MockItemService::new());
         service.insert_item(make_summary(351234, ItemKind::Pr, TrackingStatus::Active));
+        service.insert_item(make_repo_summary(
+            "nix-community/home-manager",
+            351234,
+            ItemKind::Pr,
+            TrackingStatus::Active,
+        ));
+        service.insert_item(make_repo_summary(
+            "nix-community/home-manager",
+            5432,
+            ItemKind::Issue,
+            TrackingStatus::Active,
+        ));
         let router = build_router(service);
 
+        // Bare number route deletes ONLY the default_repo item.
         let (status_del, body_del) =
             send_request(&router, Method::DELETE, "/api/v1/items/351234", None).await;
         assert_eq!(status_del, StatusCode::NO_CONTENT);
@@ -665,17 +892,66 @@ mod tests {
         let err_missing: ApiErrorBody = serde_json::from_slice(&body_missing).unwrap();
         assert_eq!(err_missing.error, "item #351234 is not watched");
 
-        let (status_unknown, body_unknown) =
-            send_request(&router, Method::DELETE, "/api/v1/items/99999999", None).await;
-        assert_eq!(status_unknown, StatusCode::NOT_FOUND);
-        let err_unknown: ApiErrorBody = serde_json::from_slice(&body_unknown).unwrap();
-        assert_eq!(err_unknown.error, "item #99999999 is not watched");
+        // Explicit owner/repo/number deletes the item in nix-community/home-manager.
+        let (status_del_hm, body_del_hm) = send_request(
+            &router,
+            Method::DELETE,
+            "/api/v1/items/nix-community/home-manager/351234",
+            None,
+        )
+        .await;
+        assert_eq!(status_del_hm, StatusCode::NO_CONTENT);
+        assert!(body_del_hm.is_empty());
+
+        let (status_del_hm2, _) = send_request(
+            &router,
+            Method::DELETE,
+            "/api/v1/items/nix-community/home-manager/5432",
+            None,
+        )
+        .await;
+        assert_eq!(status_del_hm2, StatusCode::NO_CONTENT);
+
+        let (status_unknown_repo_item, body_unknown_repo_item) = send_request(
+            &router,
+            Method::DELETE,
+            "/api/v1/items/nix-community/home-manager/5432",
+            None,
+        )
+        .await;
+        assert_eq!(status_unknown_repo_item, StatusCode::NOT_FOUND);
+        let err_unknown_repo: ApiErrorBody =
+            serde_json::from_slice(&body_unknown_repo_item).unwrap();
+        assert_eq!(
+            err_unknown_repo.error,
+            "item nix-community/home-manager#5432 is not watched"
+        );
 
         let (status_bad_path, body_bad_path) =
             send_request(&router, Method::DELETE, "/api/v1/items/notanumber", None).await;
         assert_eq!(status_bad_path, StatusCode::BAD_REQUEST);
         let err_bad_path: ApiErrorBody = serde_json::from_slice(&body_bad_path).unwrap();
         assert!(!err_bad_path.error.is_empty());
+
+        let (status_bad_repo_num, _) = send_request(
+            &router,
+            Method::DELETE,
+            "/api/v1/items/nix-community/home-manager/notanumber",
+            None,
+        )
+        .await;
+        assert_eq!(status_bad_repo_num, StatusCode::BAD_REQUEST);
+
+        let (status_bad_slug, body_bad_slug) = send_request(
+            &router,
+            Method::DELETE,
+            "/api/v1/items/bad!owner/repo/123",
+            None,
+        )
+        .await;
+        assert_eq!(status_bad_slug, StatusCode::BAD_REQUEST);
+        let err_bad_slug: ApiErrorBody = serde_json::from_slice(&body_bad_slug).unwrap();
+        assert!(err_bad_slug.error.contains("invalid repository slug"));
     }
 
     #[tokio::test]
@@ -683,7 +959,14 @@ mod tests {
         let service = Arc::new(MockItemService::new());
         let events: Vec<EventLogEntry> = (1..=30)
             .rev()
-            .map(|i| make_event(i, 351000 + i as u64, Milestone::PrMerged))
+            .map(|i| {
+                make_event(
+                    i,
+                    DEFAULT_REPO,
+                    351000 + i as u64,
+                    Milestone::branch("nixos-unstable"),
+                )
+            })
             .collect();
         service.set_events(events);
         let router = build_router(service.clone());
@@ -694,6 +977,7 @@ mod tests {
         let list_20: Vec<EventLogEntry> = serde_json::from_slice(&body_20).unwrap();
         assert_eq!(list_20.len(), 20);
         assert_eq!(list_20[0].id, 30);
+        assert_eq!(list_20[0].milestone, Milestone::branch("nixos-unstable"));
         assert_eq!(service.last_events_limit(), Some(20));
 
         // Default limit is 50.
@@ -739,15 +1023,30 @@ mod tests {
             "#351234".to_string(),
             "503000".to_string(),
             "not-a-valid-item".to_string(),
+            "nix-community/home-manager#5432".to_string(),
             "https://github.com/NixOS/nixpkgs/issues/351235".to_string(),
         ];
 
         let count = seed_configured_items(&service, &inputs).await;
-        assert_eq!(count, 3);
+        assert_eq!(count, 4);
 
-        let stored = service.list_items(ItemStatusFilter::All).await.unwrap();
-        let numbers: Vec<u64> = stored.into_iter().map(|s| s.item.number).collect();
-        assert_eq!(numbers, vec![351000, 351234, 351235]);
+        let stored = service
+            .list_items(ItemStatusFilter::All, None)
+            .await
+            .unwrap();
+        let pairs: Vec<(String, u64)> = stored
+            .into_iter()
+            .map(|s| (s.item.repo, s.item.number))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("NixOS/nixpkgs".to_string(), 351000),
+                ("NixOS/nixpkgs".to_string(), 351234),
+                ("nix-community/home-manager".to_string(), 5432),
+                ("NixOS/nixpkgs".to_string(), 351235),
+            ]
+        );
     }
 
     #[tokio::test]

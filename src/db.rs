@@ -1,48 +1,45 @@
-use crate::domain::{
-    BranchHead, DeliveryStatus, EventLogEntry, ItemKind, ItemState, ItemStatusFilter, Milestone,
-    MilestoneEvent, TrackingStatus, WatchedItem, WatchedItemSummary,
-};
-use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-const SCHEMA_SQL: &str = "
+use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+
+use crate::domain::{
+    BranchHead, DEFAULT_REPO, DeliveryStatus, EventLogEntry, ItemKind, ItemState, ItemStatusFilter,
+    Milestone, MilestoneEvent, TrackingStatus, WatchedItem,
+};
+
+const SCHEMA_TABLES_SQL: &str = "
 CREATE TABLE IF NOT EXISTS watched_items (
-    number INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('pr', 'issue')),
     title TEXT NOT NULL,
     html_url TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('open', 'closed')),
     base_ref TEXT,
     merge_commit_sha TEXT,
-    tracks_unstable INTEGER NOT NULL DEFAULT 0 CHECK (tracks_unstable IN (0, 1)),
+    tracks_branches INTEGER NOT NULL DEFAULT 0 CHECK (tracks_branches IN (0, 1)),
     tracking_status TEXT NOT NULL CHECK (tracking_status IN ('active', 'completed')),
     etag TEXT,
     added_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    UNIQUE(repo, number)
 );
-
-CREATE INDEX IF NOT EXISTS idx_watched_items_status_added
-    ON watched_items(tracking_status, added_at DESC, number DESC);
 
 CREATE TABLE IF NOT EXISTS milestone_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    item_number INTEGER NOT NULL,
-    milestone TEXT NOT NULL CHECK (milestone IN (
-        'issue_closed',
-        'pr_closed',
-        'pr_merged',
-        'pr_nixpkgs_unstable',
-        'pr_nixos_unstable'
-    )),
+    item_id INTEGER NOT NULL REFERENCES watched_items(id) ON DELETE CASCADE,
+    milestone TEXT NOT NULL,
     is_baseline INTEGER NOT NULL DEFAULT 0 CHECK (is_baseline IN (0, 1)),
     reached_at TEXT NOT NULL,
     delivery_status TEXT NOT NULL CHECK (delivery_status IN (
         'skipped_baseline',
+        'skipped_disabled',
         'pending',
         'delivered'
     )),
@@ -50,35 +47,44 @@ CREATE TABLE IF NOT EXISTS milestone_events (
     next_attempt_at TEXT,
     last_error TEXT,
     delivered_at TEXT,
-    FOREIGN KEY(item_number) REFERENCES watched_items(number) ON DELETE CASCADE,
-    UNIQUE(item_number, milestone)
+    UNIQUE(item_id, milestone)
 );
 
+CREATE TABLE IF NOT EXISTS branch_heads (
+    repo TEXT NOT NULL COLLATE NOCASE,
+    branch TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    etag TEXT,
+    checked_at TEXT NOT NULL,
+    PRIMARY KEY (repo, branch)
+);
+";
+
+const SCHEMA_INDEXES_SQL: &str = "
+CREATE INDEX IF NOT EXISTS idx_watched_items_status_added
+    ON watched_items(tracking_status, added_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_watched_items_repo_added
+    ON watched_items(repo, added_at DESC, id DESC);
+
 CREATE INDEX IF NOT EXISTS idx_milestone_events_item_order
-    ON milestone_events(item_number, reached_at ASC, id ASC);
+    ON milestone_events(item_id, reached_at ASC, id ASC);
 
 CREATE INDEX IF NOT EXISTS idx_milestone_events_outbox
     ON milestone_events(delivery_status, next_attempt_at, id ASC);
 
 CREATE INDEX IF NOT EXISTS idx_milestone_events_log_order
     ON milestone_events(reached_at DESC, id DESC);
-
-CREATE TABLE IF NOT EXISTS branch_heads (
-    branch TEXT PRIMARY KEY,
-    head_sha TEXT NOT NULL,
-    etag TEXT,
-    checked_at TEXT NOT NULL
-);
 ";
 
 const ITEM_COLUMNS: &str = "
-    number, kind, title, html_url, state, base_ref, merge_commit_sha,
-    tracks_unstable, tracking_status, etag, added_at, updated_at
+    repo, number, kind, title, html_url, state, base_ref, merge_commit_sha,
+    tracks_branches, tracking_status, etag, added_at, updated_at
 ";
 
-const MILESTONE_COLUMNS: &str = "
-    id, item_number, milestone, is_baseline, reached_at,
-    delivery_status, delivery_attempts, next_attempt_at, last_error, delivered_at
+const JOINED_MILESTONE_COLUMNS: &str = "
+    e.id, w.repo, w.number, e.milestone, e.is_baseline, e.reached_at,
+    e.delivery_status, e.delivery_attempts, e.next_attempt_at, e.last_error, e.delivered_at
 ";
 
 #[derive(Debug, thiserror::Error)]
@@ -119,34 +125,51 @@ impl Database {
         Self::init_connection(conn)
     }
 
-    fn init_connection(conn: Connection) -> Result<Self, DbError> {
+    fn init_connection(mut conn: Connection) -> Result<Self, DbError> {
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;
              PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;",
         )?;
-        conn.execute_batch(SCHEMA_SQL)?;
+        Self::migrate_and_init_schema(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    fn migrate_and_init_schema(conn: &mut Connection) -> Result<(), DbError> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if watched_items_needs_v1_migration(&tx)? {
+            migrate_v1_to_v2(&tx)?;
+        } else {
+            tx.execute_batch(SCHEMA_TABLES_SQL)?;
+        }
+        tx.execute_batch(SCHEMA_INDEXES_SQL)?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, DbError> {
         self.conn.lock().map_err(|_| DbError::LockPoisoned)
     }
 
-    pub fn get_item(&self, number: u64) -> Result<Option<WatchedItem>, DbError> {
+    pub fn get_item(&self, repo: &str, number: u64) -> Result<Option<WatchedItem>, DbError> {
         let conn = self.lock()?;
-        Self::fetch_item(&conn, number)
+        Ok(Self::fetch_item_with_id(&conn, repo, number)?.map(|(_, item)| item))
     }
 
-    pub fn get_item_summary(&self, number: u64) -> Result<Option<WatchedItemSummary>, DbError> {
-        let conn = self.lock()?;
-        let Some(item) = Self::fetch_item(&conn, number)? else {
+    pub fn get_item_records(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<Option<(WatchedItem, Vec<MilestoneEvent>)>, DbError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let Some((item_id, item)) = Self::fetch_item_with_id(&tx, repo, number)? else {
             return Ok(None);
         };
-        let milestones = Self::fetch_item_milestones(&conn, number)?;
-        Ok(Some(WatchedItemSummary { item, milestones }))
+        let milestones = Self::fetch_milestones_by_item_id(&tx, item_id)?;
+        Ok(Some((item, milestones)))
     }
 
     pub fn upsert_item(&self, item: &WatchedItem) -> Result<bool, DbError> {
@@ -155,28 +178,32 @@ impl Database {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let existed: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM watched_items WHERE number = ?1)",
-            params![number_sql],
+            "SELECT EXISTS(
+                 SELECT 1 FROM watched_items
+                 WHERE repo = ?1 COLLATE NOCASE AND number = ?2
+             )",
+            params![item.repo, number_sql],
             |row| row.get(0),
         )?;
 
         tx.execute(
             "INSERT INTO watched_items (
-                 number, kind, title, html_url, state, base_ref, merge_commit_sha,
-                 tracks_unstable, tracking_status, etag, added_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-             ON CONFLICT(number) DO UPDATE SET
+                 repo, number, kind, title, html_url, state, base_ref, merge_commit_sha,
+                 tracks_branches, tracking_status, etag, added_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(repo, number) DO UPDATE SET
                  kind = excluded.kind,
                  title = excluded.title,
                  html_url = excluded.html_url,
                  state = excluded.state,
                  base_ref = excluded.base_ref,
                  merge_commit_sha = excluded.merge_commit_sha,
-                 tracks_unstable = excluded.tracks_unstable,
+                 tracks_branches = excluded.tracks_branches,
                  tracking_status = excluded.tracking_status,
                  etag = excluded.etag,
                  updated_at = excluded.updated_at",
             params![
+                item.repo,
                 number_sql,
                 item.kind.as_str(),
                 item.title,
@@ -184,7 +211,7 @@ impl Database {
                 item.state.as_str(),
                 item.base_ref,
                 item.merge_commit_sha,
-                bool_to_sql(item.tracks_unstable),
+                bool_to_sql(item.tracks_branches),
                 item.tracking_status.as_str(),
                 item.etag,
                 format_ts(item.added_at),
@@ -196,7 +223,11 @@ impl Database {
         Ok(!existed)
     }
 
-    pub fn list_items(&self, filter: ItemStatusFilter) -> Result<Vec<WatchedItemSummary>, DbError> {
+    pub fn list_item_records(
+        &self,
+        filter: ItemStatusFilter,
+        repo: Option<&str>,
+    ) -> Result<Vec<(WatchedItem, Vec<MilestoneEvent>)>, DbError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
 
@@ -206,29 +237,62 @@ impl Database {
             ItemStatusFilter::All => None,
         };
 
-        let mut items = Vec::new();
-        if let Some(status) = status_filter {
-            let sql = format!(
-                "SELECT {ITEM_COLUMNS}
-                 FROM watched_items
-                 WHERE tracking_status = ?1
-                 ORDER BY added_at DESC, number DESC"
-            );
-            let mut stmt = tx.prepare(&sql)?;
-            let mut rows = stmt.query(params![status])?;
-            while let Some(row) = rows.next()? {
-                items.push(parse_watched_item(row, 0)?);
+        let mut items: Vec<(i64, WatchedItem)> = Vec::new();
+        match (status_filter, repo) {
+            (None, None) => {
+                let sql = format!(
+                    "SELECT id, {ITEM_COLUMNS}
+                     FROM watched_items
+                     ORDER BY added_at DESC, id DESC"
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let id: i64 = row.get(0)?;
+                    items.push((id, parse_watched_item(row, 1)?));
+                }
             }
-        } else {
-            let sql = format!(
-                "SELECT {ITEM_COLUMNS}
-                 FROM watched_items
-                 ORDER BY added_at DESC, number DESC"
-            );
-            let mut stmt = tx.prepare(&sql)?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                items.push(parse_watched_item(row, 0)?);
+            (Some(status), None) => {
+                let sql = format!(
+                    "SELECT id, {ITEM_COLUMNS}
+                     FROM watched_items
+                     WHERE tracking_status = ?1
+                     ORDER BY added_at DESC, id DESC"
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let mut rows = stmt.query(params![status])?;
+                while let Some(row) = rows.next()? {
+                    let id: i64 = row.get(0)?;
+                    items.push((id, parse_watched_item(row, 1)?));
+                }
+            }
+            (None, Some(repo_filter)) => {
+                let sql = format!(
+                    "SELECT id, {ITEM_COLUMNS}
+                     FROM watched_items
+                     WHERE repo = ?1 COLLATE NOCASE
+                     ORDER BY added_at DESC, id DESC"
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let mut rows = stmt.query(params![repo_filter])?;
+                while let Some(row) = rows.next()? {
+                    let id: i64 = row.get(0)?;
+                    items.push((id, parse_watched_item(row, 1)?));
+                }
+            }
+            (Some(status), Some(repo_filter)) => {
+                let sql = format!(
+                    "SELECT id, {ITEM_COLUMNS}
+                     FROM watched_items
+                     WHERE tracking_status = ?1 AND repo = ?2 COLLATE NOCASE
+                     ORDER BY added_at DESC, id DESC"
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let mut rows = stmt.query(params![status, repo_filter])?;
+                while let Some(row) = rows.next()? {
+                    let id: i64 = row.get(0)?;
+                    items.push((id, parse_watched_item(row, 1)?));
+                }
             }
         }
 
@@ -236,95 +300,138 @@ impl Database {
             return Ok(Vec::new());
         }
 
-        let mut milestones_by_item: HashMap<u64, Vec<MilestoneEvent>> =
+        let mut milestones_by_item: HashMap<i64, Vec<MilestoneEvent>> =
             HashMap::with_capacity(items.len());
 
-        if let Some(status) = status_filter {
-            let mut stmt = tx.prepare(
-                "SELECT
-                     e.id, e.item_number, e.milestone, e.is_baseline, e.reached_at,
-                     e.delivery_status, e.delivery_attempts, e.next_attempt_at,
-                     e.last_error, e.delivered_at
-                 FROM milestone_events e
-                 INNER JOIN watched_items w ON w.number = e.item_number
-                 WHERE w.tracking_status = ?1
-                 ORDER BY e.reached_at ASC, e.id ASC",
-            )?;
-            let mut rows = stmt.query(params![status])?;
-            while let Some(row) = rows.next()? {
-                let ev = parse_milestone_event(row, 0)?;
-                milestones_by_item
-                    .entry(ev.item_number)
-                    .or_default()
-                    .push(ev);
+        match (status_filter, repo) {
+            (None, None) => {
+                let sql = format!(
+                    "SELECT e.item_id, {JOINED_MILESTONE_COLUMNS}
+                     FROM milestone_events e
+                     INNER JOIN watched_items w ON w.id = e.item_id
+                     ORDER BY e.reached_at ASC, e.id ASC"
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let item_id: i64 = row.get(0)?;
+                    let ev = parse_milestone_event(row, 1)?;
+                    milestones_by_item.entry(item_id).or_default().push(ev);
+                }
             }
-        } else {
-            let sql = format!(
-                "SELECT {MILESTONE_COLUMNS}
-                 FROM milestone_events
-                 ORDER BY reached_at ASC, id ASC"
-            );
-            let mut stmt = tx.prepare(&sql)?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let ev = parse_milestone_event(row, 0)?;
-                milestones_by_item
-                    .entry(ev.item_number)
-                    .or_default()
-                    .push(ev);
+            (Some(status), None) => {
+                let sql = format!(
+                    "SELECT e.item_id, {JOINED_MILESTONE_COLUMNS}
+                     FROM milestone_events e
+                     INNER JOIN watched_items w ON w.id = e.item_id
+                     WHERE w.tracking_status = ?1
+                     ORDER BY e.reached_at ASC, e.id ASC"
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let mut rows = stmt.query(params![status])?;
+                while let Some(row) = rows.next()? {
+                    let item_id: i64 = row.get(0)?;
+                    let ev = parse_milestone_event(row, 1)?;
+                    milestones_by_item.entry(item_id).or_default().push(ev);
+                }
+            }
+            (None, Some(repo_filter)) => {
+                let sql = format!(
+                    "SELECT e.item_id, {JOINED_MILESTONE_COLUMNS}
+                     FROM milestone_events e
+                     INNER JOIN watched_items w ON w.id = e.item_id
+                     WHERE w.repo = ?1 COLLATE NOCASE
+                     ORDER BY e.reached_at ASC, e.id ASC"
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let mut rows = stmt.query(params![repo_filter])?;
+                while let Some(row) = rows.next()? {
+                    let item_id: i64 = row.get(0)?;
+                    let ev = parse_milestone_event(row, 1)?;
+                    milestones_by_item.entry(item_id).or_default().push(ev);
+                }
+            }
+            (Some(status), Some(repo_filter)) => {
+                let sql = format!(
+                    "SELECT e.item_id, {JOINED_MILESTONE_COLUMNS}
+                     FROM milestone_events e
+                     INNER JOIN watched_items w ON w.id = e.item_id
+                     WHERE w.tracking_status = ?1 AND w.repo = ?2 COLLATE NOCASE
+                     ORDER BY e.reached_at ASC, e.id ASC"
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let mut rows = stmt.query(params![status, repo_filter])?;
+                while let Some(row) = rows.next()? {
+                    let item_id: i64 = row.get(0)?;
+                    let ev = parse_milestone_event(row, 1)?;
+                    milestones_by_item.entry(item_id).or_default().push(ev);
+                }
             }
         }
 
-        let summaries = items
+        let records = items
             .into_iter()
-            .map(|item| {
-                let milestones = milestones_by_item.remove(&item.number).unwrap_or_default();
-                WatchedItemSummary { item, milestones }
+            .map(|(item_id, item)| {
+                let milestones = milestones_by_item.remove(&item_id).unwrap_or_default();
+                (item, milestones)
             })
             .collect();
 
-        Ok(summaries)
+        Ok(records)
     }
 
-    pub fn list_active_items(&self) -> Result<Vec<WatchedItemSummary>, DbError> {
-        self.list_items(ItemStatusFilter::Active)
+    pub fn list_active_item_records(
+        &self,
+    ) -> Result<Vec<(WatchedItem, Vec<MilestoneEvent>)>, DbError> {
+        self.list_item_records(ItemStatusFilter::Active, None)
     }
 
-    pub fn remove_item(&self, number: u64) -> Result<bool, DbError> {
+    pub fn remove_item(&self, repo: &str, number: u64) -> Result<bool, DbError> {
         let number_sql = u64_to_sql(number)?;
         let conn = self.lock()?;
         let deleted = conn.execute(
-            "DELETE FROM watched_items WHERE number = ?1",
-            params![number_sql],
+            "DELETE FROM watched_items WHERE repo = ?1 COLLATE NOCASE AND number = ?2",
+            params![repo, number_sql],
         )?;
         Ok(deleted > 0)
     }
 
     pub fn record_milestone(
         &self,
+        repo: &str,
         item_number: u64,
-        milestone: Milestone,
+        milestone: &Milestone,
         is_baseline: bool,
+        notify_enabled: bool,
         reached_at: DateTime<Utc>,
     ) -> Result<Option<MilestoneEvent>, DbError> {
         let item_number_sql = u64_to_sql(item_number)?;
         let delivery_status = if is_baseline {
             DeliveryStatus::SkippedBaseline
+        } else if !notify_enabled {
+            DeliveryStatus::SkippedDisabled
         } else {
             DeliveryStatus::Pending
         };
+        let milestone_code = milestone.as_code();
 
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        let item_id: i64 = tx.query_row(
+            "SELECT id FROM watched_items WHERE repo = ?1 COLLATE NOCASE AND number = ?2",
+            params![repo, item_number_sql],
+            |row| row.get(0),
+        )?;
+
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO milestone_events (
-                 item_number, milestone, is_baseline, reached_at,
+                 item_id, milestone, is_baseline, reached_at,
                  delivery_status, delivery_attempts, next_attempt_at, last_error, delivered_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, NULL, NULL)",
             params![
-                item_number_sql,
-                milestone.as_str(),
+                item_id,
+                milestone_code,
                 bool_to_sql(is_baseline),
                 format_ts(reached_at),
                 delivery_status.as_str(),
@@ -337,7 +444,12 @@ impl Database {
         }
 
         let row_id = tx.last_insert_rowid();
-        let sql = format!("SELECT {MILESTONE_COLUMNS} FROM milestone_events WHERE id = ?1");
+        let sql = format!(
+            "SELECT {JOINED_MILESTONE_COLUMNS}
+             FROM milestone_events e
+             INNER JOIN watched_items w ON w.id = e.item_id
+             WHERE e.id = ?1"
+        );
         let event = {
             let mut stmt = tx.prepare(&sql)?;
             let mut rows = stmt.query(params![row_id])?;
@@ -349,9 +461,27 @@ impl Database {
         Ok(Some(event))
     }
 
-    pub fn get_item_milestones(&self, item_number: u64) -> Result<Vec<MilestoneEvent>, DbError> {
+    pub fn get_item_milestones(
+        &self,
+        repo: &str,
+        item_number: u64,
+    ) -> Result<Vec<MilestoneEvent>, DbError> {
+        let item_number_sql = u64_to_sql(item_number)?;
         let conn = self.lock()?;
-        Self::fetch_item_milestones(&conn, item_number)
+        let sql = format!(
+            "SELECT {JOINED_MILESTONE_COLUMNS}
+             FROM milestone_events e
+             INNER JOIN watched_items w ON w.id = e.item_id
+             WHERE w.repo = ?1 COLLATE NOCASE AND w.number = ?2
+             ORDER BY e.reached_at ASC, e.id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![repo, item_number_sql])?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next()? {
+            events.push(parse_milestone_event(row, 0)?);
+        }
+        Ok(events)
     }
 
     pub fn list_due_pending_events(
@@ -359,26 +489,26 @@ impl Database {
         now: DateTime<Utc>,
     ) -> Result<Vec<(WatchedItem, MilestoneEvent)>, DbError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let sql = format!(
             "SELECT
-                 w.number, w.kind, w.title, w.html_url, w.state, w.base_ref, w.merge_commit_sha,
-                 w.tracks_unstable, w.tracking_status, w.etag, w.added_at, w.updated_at,
-                 e.id, e.item_number, e.milestone, e.is_baseline, e.reached_at,
-                 e.delivery_status, e.delivery_attempts, e.next_attempt_at,
-                 e.last_error, e.delivered_at
+                 w.repo, w.number, w.kind, w.title, w.html_url, w.state, w.base_ref,
+                 w.merge_commit_sha, w.tracks_branches, w.tracking_status, w.etag,
+                 w.added_at, w.updated_at,
+                 {JOINED_MILESTONE_COLUMNS}
              FROM milestone_events e
-             INNER JOIN watched_items w ON w.number = e.item_number
+             INNER JOIN watched_items w ON w.id = e.item_id
              WHERE e.delivery_status = 'pending'
                AND (e.next_attempt_at IS NULL OR e.next_attempt_at <= ?1)
-             ORDER BY e.id ASC",
-        )?;
+             ORDER BY e.id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
 
         let now_sql = format_ts(now);
         let mut rows = stmt.query(params![now_sql])?;
         let mut due = Vec::new();
         while let Some(row) = rows.next()? {
             let item = parse_watched_item(row, 0)?;
-            let event = parse_milestone_event(row, 12)?;
+            let event = parse_milestone_event(row, 13)?;
             due.push((item, event));
         }
         Ok(due)
@@ -423,22 +553,31 @@ impl Database {
         i64_to_u32(attempts_i64, "milestone_events.delivery_attempts")
     }
 
-    pub fn get_branch_head(&self, branch: &str) -> Result<Option<BranchHead>, DbError> {
+    pub fn get_branch_head(&self, repo: &str, branch: &str) -> Result<Option<BranchHead>, DbError> {
         let conn = self.lock()?;
-        let raw: Option<(String, String, Option<String>, String)> = conn
+        let raw: Option<(String, String, String, Option<String>, String)> = conn
             .query_row(
-                "SELECT branch, head_sha, etag, checked_at
+                "SELECT repo, branch, head_sha, etag, checked_at
                  FROM branch_heads
-                 WHERE branch = ?1",
-                params![branch],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                 WHERE repo = ?1 COLLATE NOCASE AND branch = ?2",
+                params![repo, branch],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .optional()?;
 
         match raw {
-            Some((branch, head_sha, etag, checked_at_raw)) => {
+            Some((stored_repo, branch, head_sha, etag, checked_at_raw)) => {
                 let checked_at = parse_ts(&checked_at_raw, "branch_heads.checked_at")?;
                 Ok(Some(BranchHead {
+                    repo: stored_repo,
                     branch,
                     head_sha,
                     etag,
@@ -452,13 +591,14 @@ impl Database {
     pub fn upsert_branch_head(&self, head: &BranchHead) -> Result<(), DbError> {
         let conn = self.lock()?;
         conn.execute(
-            "INSERT INTO branch_heads (branch, head_sha, etag, checked_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(branch) DO UPDATE SET
+            "INSERT INTO branch_heads (repo, branch, head_sha, etag, checked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(repo, branch) DO UPDATE SET
                  head_sha = excluded.head_sha,
                  etag = excluded.etag,
                  checked_at = excluded.checked_at",
             params![
+                head.repo,
                 head.branch,
                 head.head_sha,
                 head.etag,
@@ -477,7 +617,8 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT
                  e.id,
-                 e.item_number,
+                 w.repo,
+                 w.number,
                  w.kind,
                  w.title,
                  w.html_url,
@@ -488,7 +629,7 @@ impl Database {
                  e.delivered_at,
                  e.last_error
              FROM milestone_events e
-             INNER JOIN watched_items w ON w.number = e.item_number
+             INNER JOIN watched_items w ON w.id = e.item_id
              ORDER BY e.reached_at DESC, e.id DESC
              LIMIT ?1",
         )?;
@@ -501,36 +642,195 @@ impl Database {
         Ok(entries)
     }
 
-    fn fetch_item(conn: &Connection, number: u64) -> Result<Option<WatchedItem>, DbError> {
+    fn fetch_item_with_id(
+        conn: &Connection,
+        repo: &str,
+        number: u64,
+    ) -> Result<Option<(i64, WatchedItem)>, DbError> {
         let number_sql = u64_to_sql(number)?;
-        let sql = format!("SELECT {ITEM_COLUMNS} FROM watched_items WHERE number = ?1");
+        let sql = format!(
+            "SELECT id, {ITEM_COLUMNS}
+             FROM watched_items
+             WHERE repo = ?1 COLLATE NOCASE AND number = ?2"
+        );
         let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query(params![number_sql])?;
+        let mut rows = stmt.query(params![repo, number_sql])?;
         match rows.next()? {
-            Some(row) => Ok(Some(parse_watched_item(row, 0)?)),
+            Some(row) => {
+                let id: i64 = row.get(0)?;
+                let item = parse_watched_item(row, 1)?;
+                Ok(Some((id, item)))
+            }
             None => Ok(None),
         }
     }
 
-    fn fetch_item_milestones(
+    fn fetch_milestones_by_item_id(
         conn: &Connection,
-        item_number: u64,
+        item_id: i64,
     ) -> Result<Vec<MilestoneEvent>, DbError> {
-        let item_number_sql = u64_to_sql(item_number)?;
         let sql = format!(
-            "SELECT {MILESTONE_COLUMNS}
-             FROM milestone_events
-             WHERE item_number = ?1
-             ORDER BY reached_at ASC, id ASC"
+            "SELECT {JOINED_MILESTONE_COLUMNS}
+             FROM milestone_events e
+             INNER JOIN watched_items w ON w.id = e.item_id
+             WHERE e.item_id = ?1
+             ORDER BY e.reached_at ASC, e.id ASC"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query(params![item_number_sql])?;
+        let mut rows = stmt.query(params![item_id])?;
         let mut events = Vec::new();
         while let Some(row) = rows.next()? {
             events.push(parse_milestone_event(row, 0)?);
         }
         Ok(events)
     }
+}
+
+fn watched_items_needs_v1_migration(tx: &Transaction<'_>) -> Result<bool, DbError> {
+    let mut stmt = tx.prepare("PRAGMA table_info(watched_items)")?;
+    let mut rows = stmt.query([])?;
+    let mut saw_any_column = false;
+    let mut has_repo_column = false;
+    while let Some(row) = rows.next()? {
+        saw_any_column = true;
+        let col_name: String = row.get(1)?;
+        if col_name.eq_ignore_ascii_case("repo") {
+            has_repo_column = true;
+        }
+    }
+    Ok(saw_any_column && !has_repo_column)
+}
+
+fn table_exists(tx: &Transaction<'_>, table_name: &str) -> Result<bool, DbError> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![table_name],
+        |row| row.get(0),
+    )?;
+    Ok(exists)
+}
+
+struct V1MilestoneRow {
+    id: i64,
+    item_id: i64,
+    milestone_code: String,
+    is_baseline: i64,
+    reached_at: String,
+    delivery_status: String,
+    delivery_attempts: i64,
+    next_attempt_at: Option<String>,
+    last_error: Option<String>,
+    delivered_at: Option<String>,
+}
+
+fn migrate_v1_to_v2(tx: &Transaction<'_>) -> Result<(), DbError> {
+    let has_milestone_events = table_exists(tx, "milestone_events")?;
+    let has_branch_heads = table_exists(tx, "branch_heads")?;
+
+    tx.execute_batch("ALTER TABLE watched_items RENAME TO watched_items_v1;")?;
+    if has_milestone_events {
+        tx.execute_batch("ALTER TABLE milestone_events RENAME TO milestone_events_v1;")?;
+    }
+    if has_branch_heads {
+        tx.execute_batch("ALTER TABLE branch_heads RENAME TO branch_heads_v1;")?;
+    }
+
+    tx.execute_batch(SCHEMA_TABLES_SQL)?;
+
+    tx.execute(
+        "INSERT INTO watched_items (
+             repo, number, kind, title, html_url, state, base_ref, merge_commit_sha,
+             tracks_branches, tracking_status, etag, added_at, updated_at
+         )
+         SELECT
+             ?1, number, kind, title, html_url, state, base_ref, merge_commit_sha,
+             tracks_unstable, tracking_status, etag, added_at, updated_at
+         FROM watched_items_v1
+         ORDER BY added_at ASC, number ASC",
+        params![DEFAULT_REPO],
+    )?;
+
+    if has_milestone_events {
+        let v1_events = {
+            let mut stmt = tx.prepare(
+                "SELECT
+                     e.id,
+                     w.id,
+                     e.milestone,
+                     e.is_baseline,
+                     e.reached_at,
+                     e.delivery_status,
+                     e.delivery_attempts,
+                     e.next_attempt_at,
+                     e.last_error,
+                     e.delivered_at
+                 FROM milestone_events_v1 e
+                 INNER JOIN watched_items w
+                     ON w.repo = ?1 COLLATE NOCASE AND w.number = e.item_number
+                 ORDER BY e.id ASC",
+            )?;
+            let mut rows = stmt.query(params![DEFAULT_REPO])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let raw_milestone: String = row.get(2)?;
+                let parsed = Milestone::from_str(&raw_milestone)
+                    .map_err(|e| DbError::Parse(e.to_string()))?;
+                out.push(V1MilestoneRow {
+                    id: row.get(0)?,
+                    item_id: row.get(1)?,
+                    milestone_code: parsed.as_code(),
+                    is_baseline: row.get(3)?,
+                    reached_at: row.get(4)?,
+                    delivery_status: row.get(5)?,
+                    delivery_attempts: row.get(6)?,
+                    next_attempt_at: row.get(7)?,
+                    last_error: row.get(8)?,
+                    delivered_at: row.get(9)?,
+                });
+            }
+            out
+        };
+
+        let mut insert_stmt = tx.prepare(
+            "INSERT INTO milestone_events (
+                 id, item_id, milestone, is_baseline, reached_at,
+                 delivery_status, delivery_attempts, next_attempt_at, last_error, delivered_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        for ev in v1_events {
+            insert_stmt.execute(params![
+                ev.id,
+                ev.item_id,
+                ev.milestone_code,
+                ev.is_baseline,
+                ev.reached_at,
+                ev.delivery_status,
+                ev.delivery_attempts,
+                ev.next_attempt_at,
+                ev.last_error,
+                ev.delivered_at,
+            ])?;
+        }
+    }
+
+    if has_branch_heads {
+        tx.execute(
+            "INSERT INTO branch_heads (repo, branch, head_sha, etag, checked_at)
+             SELECT ?1, branch, head_sha, etag, checked_at
+             FROM branch_heads_v1",
+            params![DEFAULT_REPO],
+        )?;
+    }
+
+    if has_milestone_events {
+        tx.execute_batch("DROP TABLE milestone_events_v1;")?;
+    }
+    tx.execute_batch("DROP TABLE watched_items_v1;")?;
+    if has_branch_heads {
+        tx.execute_batch("DROP TABLE branch_heads_v1;")?;
+    }
+
+    Ok(())
 }
 
 fn format_ts(dt: DateTime<Utc>) -> String {
@@ -582,28 +882,30 @@ fn i64_to_u32(val: i64, field: &str) -> Result<u32, DbError> {
 }
 
 fn parse_watched_item(row: &Row<'_>, offset: usize) -> Result<WatchedItem, DbError> {
-    let number = i64_to_u64(row.get(offset)?, "watched_items.number")?;
-    let kind_raw: String = row.get(offset + 1)?;
-    let title: String = row.get(offset + 2)?;
-    let html_url: String = row.get(offset + 3)?;
-    let state_raw: String = row.get(offset + 4)?;
-    let base_ref: Option<String> = row.get(offset + 5)?;
-    let merge_commit_sha: Option<String> = row.get(offset + 6)?;
-    let tracks_unstable_raw: i64 = row.get(offset + 7)?;
-    let tracking_status_raw: String = row.get(offset + 8)?;
-    let etag: Option<String> = row.get(offset + 9)?;
-    let added_at_raw: String = row.get(offset + 10)?;
-    let updated_at_raw: String = row.get(offset + 11)?;
+    let repo: String = row.get(offset)?;
+    let number = i64_to_u64(row.get(offset + 1)?, "watched_items.number")?;
+    let kind_raw: String = row.get(offset + 2)?;
+    let title: String = row.get(offset + 3)?;
+    let html_url: String = row.get(offset + 4)?;
+    let state_raw: String = row.get(offset + 5)?;
+    let base_ref: Option<String> = row.get(offset + 6)?;
+    let merge_commit_sha: Option<String> = row.get(offset + 7)?;
+    let tracks_branches_raw: i64 = row.get(offset + 8)?;
+    let tracking_status_raw: String = row.get(offset + 9)?;
+    let etag: Option<String> = row.get(offset + 10)?;
+    let added_at_raw: String = row.get(offset + 11)?;
+    let updated_at_raw: String = row.get(offset + 12)?;
 
     let kind = ItemKind::from_str(&kind_raw).map_err(|e| DbError::Parse(e.to_string()))?;
     let state = ItemState::from_str(&state_raw).map_err(|e| DbError::Parse(e.to_string()))?;
-    let tracks_unstable = sql_to_bool(tracks_unstable_raw, "watched_items.tracks_unstable")?;
+    let tracks_branches = sql_to_bool(tracks_branches_raw, "watched_items.tracks_branches")?;
     let tracking_status = TrackingStatus::from_str(&tracking_status_raw)
         .map_err(|e| DbError::Parse(e.to_string()))?;
     let added_at = parse_ts(&added_at_raw, "watched_items.added_at")?;
     let updated_at = parse_ts(&updated_at_raw, "watched_items.updated_at")?;
 
     Ok(WatchedItem {
+        repo,
         number,
         kind,
         title,
@@ -611,7 +913,7 @@ fn parse_watched_item(row: &Row<'_>, offset: usize) -> Result<WatchedItem, DbErr
         state,
         base_ref,
         merge_commit_sha,
-        tracks_unstable,
+        tracks_branches,
         tracking_status,
         etag,
         added_at,
@@ -621,15 +923,16 @@ fn parse_watched_item(row: &Row<'_>, offset: usize) -> Result<WatchedItem, DbErr
 
 fn parse_milestone_event(row: &Row<'_>, offset: usize) -> Result<MilestoneEvent, DbError> {
     let id: i64 = row.get(offset)?;
-    let item_number = i64_to_u64(row.get(offset + 1)?, "milestone_events.item_number")?;
-    let milestone_raw: String = row.get(offset + 2)?;
-    let is_baseline_raw: i64 = row.get(offset + 3)?;
-    let reached_at_raw: String = row.get(offset + 4)?;
-    let delivery_status_raw: String = row.get(offset + 5)?;
-    let delivery_attempts_raw: i64 = row.get(offset + 6)?;
-    let next_attempt_at_raw: Option<String> = row.get(offset + 7)?;
-    let last_error: Option<String> = row.get(offset + 8)?;
-    let delivered_at_raw: Option<String> = row.get(offset + 9)?;
+    let repo: String = row.get(offset + 1)?;
+    let item_number = i64_to_u64(row.get(offset + 2)?, "watched_items.number")?;
+    let milestone_raw: String = row.get(offset + 3)?;
+    let is_baseline_raw: i64 = row.get(offset + 4)?;
+    let reached_at_raw: String = row.get(offset + 5)?;
+    let delivery_status_raw: String = row.get(offset + 6)?;
+    let delivery_attempts_raw: i64 = row.get(offset + 7)?;
+    let next_attempt_at_raw: Option<String> = row.get(offset + 8)?;
+    let last_error: Option<String> = row.get(offset + 9)?;
+    let delivered_at_raw: Option<String> = row.get(offset + 10)?;
 
     let milestone =
         Milestone::from_str(&milestone_raw).map_err(|e| DbError::Parse(e.to_string()))?;
@@ -644,6 +947,7 @@ fn parse_milestone_event(row: &Row<'_>, offset: usize) -> Result<MilestoneEvent,
 
     Ok(MilestoneEvent {
         id,
+        repo,
         item_number,
         milestone,
         is_baseline,
@@ -658,16 +962,17 @@ fn parse_milestone_event(row: &Row<'_>, offset: usize) -> Result<MilestoneEvent,
 
 fn parse_event_log_entry(row: &Row<'_>) -> Result<EventLogEntry, DbError> {
     let id: i64 = row.get(0)?;
-    let item_number = i64_to_u64(row.get(1)?, "milestone_events.item_number")?;
-    let kind_raw: String = row.get(2)?;
-    let item_title: String = row.get(3)?;
-    let html_url: String = row.get(4)?;
-    let milestone_raw: String = row.get(5)?;
-    let is_baseline_raw: i64 = row.get(6)?;
-    let reached_at_raw: String = row.get(7)?;
-    let delivery_status_raw: String = row.get(8)?;
-    let delivered_at_raw: Option<String> = row.get(9)?;
-    let last_error: Option<String> = row.get(10)?;
+    let repo: String = row.get(1)?;
+    let item_number = i64_to_u64(row.get(2)?, "watched_items.number")?;
+    let kind_raw: String = row.get(3)?;
+    let item_title: String = row.get(4)?;
+    let html_url: String = row.get(5)?;
+    let milestone_raw: String = row.get(6)?;
+    let is_baseline_raw: i64 = row.get(7)?;
+    let reached_at_raw: String = row.get(8)?;
+    let delivery_status_raw: String = row.get(9)?;
+    let delivered_at_raw: Option<String> = row.get(10)?;
+    let last_error: Option<String> = row.get(11)?;
 
     let item_kind = ItemKind::from_str(&kind_raw).map_err(|e| DbError::Parse(e.to_string()))?;
     let milestone =
@@ -680,6 +985,7 @@ fn parse_event_log_entry(row: &Row<'_>) -> Result<EventLogEntry, DbError> {
 
     Ok(EventLogEntry {
         id,
+        repo,
         item_number,
         item_kind,
         item_title,
@@ -699,39 +1005,54 @@ mod tests {
     use chrono::Duration;
     use tempfile::tempdir;
 
+    const HOME_MANAGER_REPO: &str = "nix-community/home-manager";
+    const ACME_REPO: &str = "acme/webapp";
+
     fn ts(rfc3339: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(rfc3339)
             .expect("valid RFC3339 fixture")
             .with_timezone(&Utc)
     }
 
-    fn sample_pr(number: u64, status: TrackingStatus, added_at: DateTime<Utc>) -> WatchedItem {
+    fn sample_pr_in(
+        repo: &str,
+        number: u64,
+        status: TrackingStatus,
+        added_at: DateTime<Utc>,
+    ) -> WatchedItem {
         WatchedItem {
+            repo: repo.to_string(),
             number,
             kind: ItemKind::Pr,
-            title: format!("foo: init at 1.0 (#{number})"),
-            html_url: format!("https://github.com/NixOS/nixpkgs/pull/{number}"),
+            title: format!("{repo}: init at 1.0 (#{number})"),
+            html_url: format!("https://github.com/{repo}/pull/{number}"),
             state: ItemState::Open,
             base_ref: Some("master".to_string()),
             merge_commit_sha: None,
-            tracks_unstable: true,
+            tracks_branches: true,
             tracking_status: status,
-            etag: Some(format!("W/\"etag-{number}\"")),
+            etag: Some(format!("W/\"etag-{repo}-{number}\"")),
             added_at,
             updated_at: added_at,
         }
     }
 
-    fn sample_issue(number: u64, status: TrackingStatus, added_at: DateTime<Utc>) -> WatchedItem {
+    fn sample_issue_in(
+        repo: &str,
+        number: u64,
+        status: TrackingStatus,
+        added_at: DateTime<Utc>,
+    ) -> WatchedItem {
         WatchedItem {
+            repo: repo.to_string(),
             number,
             kind: ItemKind::Issue,
-            title: format!("bar: broken build (#{number})"),
-            html_url: format!("https://github.com/NixOS/nixpkgs/issues/{number}"),
+            title: format!("{repo}: broken build (#{number})"),
+            html_url: format!("https://github.com/{repo}/issues/{number}"),
             state: ItemState::Open,
             base_ref: None,
             merge_commit_sha: None,
-            tracks_unstable: false,
+            tracks_branches: false,
             tracking_status: status,
             etag: None,
             added_at,
@@ -752,7 +1073,7 @@ mod tests {
         assert!(!db_path.parent().unwrap().exists());
 
         let t0 = ts("2026-05-01T10:00:00.123456789Z");
-        let item = sample_pr(351234, TrackingStatus::Active, t0);
+        let item = sample_pr_in(DEFAULT_REPO, 351234, TrackingStatus::Active, t0);
 
         {
             let db = Database::open(&db_path).unwrap();
@@ -777,27 +1098,28 @@ mod tests {
             assert!(db.upsert_item(&item).unwrap());
         }
 
-        // Re-open the existing WAL database file to verify idempotent migrations and durability.
         let reopened = Database::open(&db_path).unwrap();
-        assert_eq!(reopened.get_item(351234).unwrap(), Some(item));
+        assert_eq!(reopened.get_item(DEFAULT_REPO, 351234).unwrap(), Some(item));
     }
 
     #[test]
     fn item_crud_and_upsert_preserves_original_added_at() {
         let db = Database::open_in_memory().unwrap();
-        assert_eq!(db.get_item(351234).unwrap(), None);
-        assert_eq!(db.get_item_summary(351234).unwrap(), None);
+        assert_eq!(db.get_item(DEFAULT_REPO, 351234).unwrap(), None);
+        assert_eq!(db.get_item_records(DEFAULT_REPO, 351234).unwrap(), None);
 
         let original_added = ts("2026-05-01T12:00:00.987654321Z");
-        let initial = sample_pr(351234, TrackingStatus::Active, original_added);
+        let initial = sample_pr_in(DEFAULT_REPO, 351234, TrackingStatus::Active, original_added);
 
-        // First upsert inserts and returns true.
         assert!(db.upsert_item(&initial).unwrap());
-        assert_eq!(db.get_item(351234).unwrap(), Some(initial.clone()));
+        assert_eq!(
+            db.get_item(DEFAULT_REPO, 351234).unwrap(),
+            Some(initial.clone())
+        );
 
-        // Second upsert updates mutable fields, preserves original added_at, and returns false.
         let later = original_added + Duration::minutes(15);
         let updated_input = WatchedItem {
+            repo: DEFAULT_REPO.to_string(),
             number: 351234,
             kind: ItemKind::Pr,
             title: "foo: init at 1.0.1".to_string(),
@@ -805,209 +1127,394 @@ mod tests {
             state: ItemState::Closed,
             base_ref: Some("release-26.05".to_string()),
             merge_commit_sha: Some("deadbeefcafebabe".to_string()),
-            tracks_unstable: false,
+            tracks_branches: false,
             tracking_status: TrackingStatus::Completed,
             etag: Some("W/\"etag-updated\"".to_string()),
-            added_at: later + Duration::hours(5), // should be ignored in favor of original_added
+            added_at: later + Duration::hours(5),
             updated_at: later,
         };
 
         assert!(!db.upsert_item(&updated_input).unwrap());
 
-        let stored = db.get_item(351234).unwrap().unwrap();
+        let stored = db.get_item(DEFAULT_REPO, 351234).unwrap().unwrap();
         assert_eq!(stored.added_at, original_added);
         assert_eq!(stored.updated_at, later);
         assert_eq!(stored.title, "foo: init at 1.0.1");
         assert_eq!(stored.state, ItemState::Closed);
         assert_eq!(stored.base_ref.as_deref(), Some("release-26.05"));
         assert_eq!(stored.merge_commit_sha.as_deref(), Some("deadbeefcafebabe"));
-        assert!(!stored.tracks_unstable);
+        assert!(!stored.tracks_branches);
         assert_eq!(stored.tracking_status, TrackingStatus::Completed);
         assert_eq!(stored.etag.as_deref(), Some("W/\"etag-updated\""));
     }
 
     #[test]
-    fn list_items_filters_by_status_and_orders_items_and_milestones() {
+    fn multi_repo_coexistence_case_insensitive_collation_and_scoped_cascade() {
+        let db = Database::open_in_memory().unwrap();
+        let t0 = ts("2026-05-01T10:00:00Z");
+
+        // Same item number (#100) across two distinct repositories!
+        let nixpkgs_100 = sample_pr_in("NixOS/nixpkgs", 100, TrackingStatus::Active, t0);
+        let hm_100 = sample_pr_in(
+            HOME_MANAGER_REPO,
+            100,
+            TrackingStatus::Active,
+            t0 + Duration::seconds(1),
+        );
+
+        assert!(db.upsert_item(&nixpkgs_100).unwrap());
+        assert!(db.upsert_item(&hm_100).unwrap());
+
+        // Case-insensitive repo lookups via COLLATE NOCASE.
+        assert_eq!(
+            db.get_item("nixos/nixpkgs", 100).unwrap(),
+            Some(nixpkgs_100.clone())
+        );
+        assert_eq!(
+            db.get_item("NIX-COMMUNITY/HOME-MANAGER", 100).unwrap(),
+            Some(hm_100.clone())
+        );
+
+        // Case-variant upsert updates existing row (returns false) and preserves stored repo casing.
+        let mut case_variant_update = nixpkgs_100.clone();
+        case_variant_update.repo = "nixos/nixpkgs".to_string();
+        case_variant_update.title = "updated via lowercase repo".to_string();
+        case_variant_update.updated_at = t0 + Duration::minutes(5);
+        assert!(!db.upsert_item(&case_variant_update).unwrap());
+
+        let fetched_nixpkgs = db.get_item("NIXOS/NIXPKGS", 100).unwrap().unwrap();
+        assert_eq!(fetched_nixpkgs.repo, "NixOS/nixpkgs");
+        assert_eq!(fetched_nixpkgs.title, "updated via lowercase repo");
+
+        // Record milestones using mixed-case repo names; joined MilestoneEvent.repo uses stored canonical repo.
+        let ev_nixpkgs = db
+            .record_milestone(
+                "nixos/nixpkgs",
+                100,
+                &Milestone::nixos_unstable(),
+                false,
+                true,
+                t0 + Duration::minutes(10),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev_nixpkgs.repo, "NixOS/nixpkgs");
+        assert_eq!(ev_nixpkgs.item_number, 100);
+
+        let ev_hm = db
+            .record_milestone(
+                "NIX-COMMUNITY/HOME-MANAGER",
+                100,
+                &Milestone::PrMerged,
+                false,
+                true,
+                t0 + Duration::minutes(11),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev_hm.repo, HOME_MANAGER_REPO);
+        assert_eq!(ev_hm.item_number, 100);
+
+        assert_eq!(
+            db.get_item_milestones("nixos/nixpkgs", 100).unwrap(),
+            vec![ev_nixpkgs.clone()]
+        );
+        assert_eq!(
+            db.get_item_milestones(HOME_MANAGER_REPO, 100).unwrap(),
+            vec![ev_hm.clone()]
+        );
+
+        // Removing nixos/nixpkgs#100 cascades ONLY nixpkgs#100 milestones, leaving home-manager#100 intact.
+        assert!(db.remove_item("nixos/nixpkgs", 100).unwrap());
+        assert!(!db.remove_item("NixOS/nixpkgs", 100).unwrap());
+        assert_eq!(db.get_item("NixOS/nixpkgs", 100).unwrap(), None);
+        assert!(
+            db.get_item_milestones("NixOS/nixpkgs", 100)
+                .unwrap()
+                .is_empty()
+        );
+
+        let remaining_hm = db.get_item_records(HOME_MANAGER_REPO, 100).unwrap();
+        assert_eq!(remaining_hm, Some((hm_100, vec![ev_hm.clone()])));
+
+        let log_entries = db.list_events(10).unwrap();
+        assert_eq!(log_entries.len(), 1);
+        assert_eq!(log_entries[0].id, ev_hm.id);
+        assert_eq!(log_entries[0].repo, HOME_MANAGER_REPO);
+    }
+
+    #[test]
+    fn list_item_records_filters_by_status_and_repo_and_orders_by_added_at_desc_id_desc() {
         let db = Database::open_in_memory().unwrap();
         let t1 = ts("2026-05-01T08:00:00Z");
         let t2 = ts("2026-05-01T09:00:00Z");
+        let t3 = ts("2026-05-01T10:00:00Z");
 
-        // Item 100 and 200 share t2 (tests number DESC tie-breaker), item 50 has earlier t1,
-        // item 300 is completed at t2 + 1h.
-        let item_50 = sample_issue(50, TrackingStatus::Active, t1);
-        let item_100 = sample_pr(100, TrackingStatus::Active, t2);
-        let item_200 = sample_pr(200, TrackingStatus::Active, t2);
-        let item_300 = sample_issue(300, TrackingStatus::Completed, t2 + Duration::hours(1));
+        // Insert in known id order:
+        // id 1: nixpkgs#50 (Active, t1)
+        // id 2: nixpkgs#100 (Active, t2)
+        // id 3: home-manager#100 (Active, t2) -> shares added_at t2 AND number 100 with id 2, higher id sorts first!
+        // id 4: acme/webapp#7 (Completed, t3)
+        let item_1 = sample_issue_in(DEFAULT_REPO, 50, TrackingStatus::Active, t1);
+        let item_2 = sample_pr_in(DEFAULT_REPO, 100, TrackingStatus::Active, t2);
+        let item_3 = sample_pr_in(HOME_MANAGER_REPO, 100, TrackingStatus::Active, t2);
+        let item_4 = sample_pr_in(ACME_REPO, 7, TrackingStatus::Completed, t3);
 
-        for item in [&item_50, &item_100, &item_200, &item_300] {
+        for item in [&item_1, &item_2, &item_3, &item_4] {
             assert!(db.upsert_item(item).unwrap());
         }
 
-        // Insert milestones out of chronological order on item 200, plus a timestamp tie to test id ASC.
-        let m_time_late = ts("2026-05-02T12:00:00Z");
-        let m_time_early = ts("2026-05-02T10:00:00Z");
+        // Insert milestones out of chronological order on home-manager#100, plus a timestamp tie to test id ASC.
+        let m_late = ts("2026-05-02T12:00:00Z");
+        let m_early = ts("2026-05-02T10:00:00Z");
 
-        let ev_late_first_id = db
-            .record_milestone(200, Milestone::PrNixpkgsUnstable, false, m_time_late)
+        let ev_late_first = db
+            .record_milestone(
+                HOME_MANAGER_REPO,
+                100,
+                &Milestone::branch("release-26.05"),
+                false,
+                true,
+                m_late,
+            )
             .unwrap()
             .unwrap();
         let ev_early = db
-            .record_milestone(200, Milestone::PrMerged, true, m_time_early)
+            .record_milestone(
+                HOME_MANAGER_REPO,
+                100,
+                &Milestone::PrMerged,
+                true,
+                true,
+                m_early,
+            )
             .unwrap()
             .unwrap();
-        let ev_late_second_id = db
-            .record_milestone(200, Milestone::PrNixosUnstable, false, m_time_late)
+        let ev_late_second = db
+            .record_milestone(
+                HOME_MANAGER_REPO,
+                100,
+                &Milestone::branch("master"),
+                false,
+                false,
+                m_late,
+            )
             .unwrap()
             .unwrap();
         let ev_completed = db
-            .record_milestone(300, Milestone::IssueClosed, false, m_time_late)
-            .unwrap()
-            .unwrap();
-
-        let active = db.list_active_items().unwrap();
-        assert_eq!(active, db.list_items(ItemStatusFilter::Active).unwrap());
-        let active_numbers: Vec<u64> = active.iter().map(|s| s.item.number).collect();
-        assert_eq!(active_numbers, vec![200, 100, 50]);
-
-        // Verify milestones on item 200 are ordered by reached_at ASC, id ASC.
-        assert_eq!(
-            active[0].milestones,
-            vec![ev_early, ev_late_first_id, ev_late_second_id]
-        );
-        assert!(active[1].milestones.is_empty());
-        assert_eq!(db.get_item_summary(200).unwrap().unwrap(), active[0]);
-
-        let completed = db.list_items(ItemStatusFilter::Completed).unwrap();
-        assert_eq!(completed.len(), 1);
-        assert_eq!(completed[0].item.number, 300);
-        assert_eq!(completed[0].milestones, vec![ev_completed]);
-
-        let all = db.list_items(ItemStatusFilter::All).unwrap();
-        let all_numbers: Vec<u64> = all.iter().map(|s| s.item.number).collect();
-        assert_eq!(all_numbers, vec![300, 200, 100, 50]);
-    }
-
-    #[test]
-    fn milestone_deduplication_baseline_status_and_fk_constraint() {
-        let db = Database::open_in_memory().unwrap();
-        let t0 = ts("2026-05-01T10:00:00Z");
-
-        assert!(
-            db.upsert_item(&sample_pr(101, TrackingStatus::Active, t0))
-                .unwrap()
-        );
-        assert!(
-            db.upsert_item(&sample_pr(102, TrackingStatus::Active, t0))
-                .unwrap()
-        );
-
-        let first = db
-            .record_milestone(101, Milestone::PrMerged, true, t0)
-            .unwrap()
-            .expect("newly inserted baseline milestone");
-        assert!(first.is_baseline);
-        assert_eq!(first.delivery_status, DeliveryStatus::SkippedBaseline);
-        assert_eq!(first.delivery_attempts, 0);
-        assert_eq!(first.next_attempt_at, None);
-        assert_eq!(first.last_error, None);
-        assert_eq!(first.delivered_at, None);
-
-        // Duplicate (item_number, milestone) must be ignored and leave original untouched.
-        let duplicate = db
-            .record_milestone(101, Milestone::PrMerged, false, t0 + Duration::minutes(10))
-            .unwrap();
-        assert_eq!(duplicate, None);
-
-        // Different milestone on same item succeeds as Pending.
-        let pending = db
             .record_milestone(
-                101,
-                Milestone::PrNixpkgsUnstable,
+                ACME_REPO,
+                7,
+                &Milestone::branch("production"),
                 false,
-                t0 + Duration::minutes(20),
+                true,
+                m_late,
             )
             .unwrap()
-            .expect("new milestone on item 101");
-        assert!(!pending.is_baseline);
-        assert_eq!(pending.delivery_status, DeliveryStatus::Pending);
-
-        // Same milestone on different item succeeds independently.
-        let other_item_ev = db
-            .record_milestone(102, Milestone::PrMerged, false, t0 + Duration::minutes(5))
             .unwrap();
-        assert!(other_item_ev.is_some());
 
-        let item_101_milestones = db.get_item_milestones(101).unwrap();
-        assert_eq!(item_101_milestones, vec![first, pending]);
+        let active = db.list_active_item_records().unwrap();
+        assert_eq!(
+            active,
+            db.list_item_records(ItemStatusFilter::Active, None)
+                .unwrap()
+        );
+        let active_keys: Vec<(&str, u64)> = active
+            .iter()
+            .map(|(it, _)| (it.repo.as_str(), it.number))
+            .collect();
+        assert_eq!(
+            active_keys,
+            vec![
+                (HOME_MANAGER_REPO, 100),
+                (DEFAULT_REPO, 100),
+                (DEFAULT_REPO, 50),
+            ]
+        );
+        assert_eq!(active[0].1, vec![ev_early, ev_late_first, ev_late_second]);
+        assert!(active[1].1.is_empty());
+        assert_eq!(
+            db.get_item_records(HOME_MANAGER_REPO, 100)
+                .unwrap()
+                .unwrap(),
+            active[0]
+        );
 
-        // Recording a milestone for an unknown item violates FOREIGN KEY.
-        let fk_err = db
-            .record_milestone(999_999, Milestone::IssueClosed, false, t0)
-            .unwrap_err();
-        assert!(matches!(fk_err, DbError::Sqlite(_)));
+        // Filter by repo (case-insensitive) + status.
+        let nixpkgs_active = db
+            .list_item_records(ItemStatusFilter::Active, Some("nixos/nixpkgs"))
+            .unwrap();
+        let nixpkgs_numbers: Vec<u64> = nixpkgs_active.iter().map(|(it, _)| it.number).collect();
+        assert_eq!(nixpkgs_numbers, vec![100, 50]);
+
+        let acme_all = db
+            .list_item_records(ItemStatusFilter::All, Some("ACME/WEBAPP"))
+            .unwrap();
+        assert_eq!(acme_all, vec![(item_4.clone(), vec![ev_completed.clone()])]);
+
+        let acme_active = db
+            .list_item_records(ItemStatusFilter::Active, Some(ACME_REPO))
+            .unwrap();
+        assert!(acme_active.is_empty());
+
+        let completed = db
+            .list_item_records(ItemStatusFilter::Completed, None)
+            .unwrap();
+        assert_eq!(completed, vec![(item_4, vec![ev_completed])]);
+
+        let all = db.list_item_records(ItemStatusFilter::All, None).unwrap();
+        let all_keys: Vec<(&str, u64)> = all
+            .iter()
+            .map(|(it, _)| (it.repo.as_str(), it.number))
+            .collect();
+        assert_eq!(
+            all_keys,
+            vec![
+                (ACME_REPO, 7),
+                (HOME_MANAGER_REPO, 100),
+                (DEFAULT_REPO, 100),
+                (DEFAULT_REPO, 50),
+            ]
+        );
     }
 
     #[test]
-    fn remove_item_cascades_milestone_events() {
+    fn dynamic_branch_milestones_deduplication_and_delivery_status_precedence() {
         let db = Database::open_in_memory().unwrap();
         let t0 = ts("2026-05-01T10:00:00Z");
 
         assert!(
-            db.upsert_item(&sample_pr(10, TrackingStatus::Active, t0))
-                .unwrap()
-        );
-        assert!(
-            db.upsert_item(&sample_pr(20, TrackingStatus::Active, t0))
+            db.upsert_item(&sample_pr_in(ACME_REPO, 42, TrackingStatus::Active, t0))
                 .unwrap()
         );
 
-        db.record_milestone(10, Milestone::PrMerged, true, t0)
+        // 1. is_baseline = true, notify_enabled = true -> SkippedBaseline
+        let baseline_enabled = db
+            .record_milestone(ACME_REPO, 42, &Milestone::PrMerged, true, true, t0)
+            .unwrap()
             .unwrap();
-        db.record_milestone(
-            10,
-            Milestone::PrNixpkgsUnstable,
-            false,
-            t0 + Duration::minutes(1),
-        )
-        .unwrap();
-        db.record_milestone(20, Milestone::PrMerged, false, t0 + Duration::minutes(2))
+        assert!(baseline_enabled.is_baseline);
+        assert_eq!(
+            baseline_enabled.delivery_status,
+            DeliveryStatus::SkippedBaseline
+        );
+
+        // 2. is_baseline = true, notify_enabled = false -> SkippedBaseline (baseline takes precedence)
+        let baseline_disabled = db
+            .record_milestone(
+                ACME_REPO,
+                42,
+                &Milestone::branch("staging"),
+                true,
+                false,
+                t0 + Duration::minutes(1),
+            )
+            .unwrap()
             .unwrap();
+        assert!(baseline_disabled.is_baseline);
+        assert_eq!(
+            baseline_disabled.delivery_status,
+            DeliveryStatus::SkippedBaseline
+        );
 
-        assert!(db.remove_item(10).unwrap());
-        assert!(!db.remove_item(10).unwrap());
+        // 3. is_baseline = false, notify_enabled = false -> SkippedDisabled
+        let muted = db
+            .record_milestone(
+                ACME_REPO,
+                42,
+                &Milestone::branch("canary"),
+                false,
+                false,
+                t0 + Duration::minutes(2),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!muted.is_baseline);
+        assert_eq!(muted.delivery_status, DeliveryStatus::SkippedDisabled);
 
-        assert_eq!(db.get_item(10).unwrap(), None);
-        assert!(db.get_item_milestones(10).unwrap().is_empty());
+        // 4. is_baseline = false, notify_enabled = true -> Pending (including slash branch names)
+        let active_branch = db
+            .record_milestone(
+                ACME_REPO,
+                42,
+                &Milestone::branch("release/2.0"),
+                false,
+                true,
+                t0 + Duration::minutes(3),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!active_branch.is_baseline);
+        assert_eq!(active_branch.delivery_status, DeliveryStatus::Pending);
+        assert_eq!(active_branch.milestone, Milestone::branch("release/2.0"));
 
-        let remaining_events = db.list_events(50).unwrap();
-        assert_eq!(remaining_events.len(), 1);
-        assert_eq!(remaining_events[0].item_number, 20);
+        // Duplicate milestone on same item is ignored via INSERT OR IGNORE.
+        let dup = db
+            .record_milestone(
+                "ACME/WEBAPP",
+                42,
+                &Milestone::branch("release/2.0"),
+                false,
+                false,
+                t0 + Duration::minutes(10),
+            )
+            .unwrap();
+        assert_eq!(dup, None);
+
+        let all_milestones = db.get_item_milestones(ACME_REPO, 42).unwrap();
+        assert_eq!(
+            all_milestones,
+            vec![baseline_enabled, baseline_disabled, muted, active_branch]
+        );
+
+        // Recording a milestone for an unknown (repo, number) returns DbError::Sqlite.
+        let missing_err = db
+            .record_milestone(ACME_REPO, 999_999, &Milestone::IssueClosed, false, true, t0)
+            .unwrap_err();
+        assert!(matches!(missing_err, DbError::Sqlite(_)));
     }
 
     #[test]
-    fn outbox_pending_retry_and_delivered_transitions() {
+    fn outbox_excludes_skipped_baseline_and_skipped_disabled_and_handles_retries() {
         let db = Database::open_in_memory().unwrap();
         let t0 = ts("2026-05-01T10:00:00.000000500Z");
-        let item = sample_pr(4242, TrackingStatus::Active, t0);
+        let item = sample_pr_in(DEFAULT_REPO, 4242, TrackingStatus::Active, t0);
         assert!(db.upsert_item(&item).unwrap());
 
-        // Baseline event must never appear in due pending outbox.
-        db.record_milestone(4242, Milestone::PrMerged, true, t0)
+        // Baseline event -> SkippedBaseline (must not enter pending outbox).
+        db.record_milestone(DEFAULT_REPO, 4242, &Milestone::PrMerged, true, true, t0)
             .unwrap();
+
+        // Disabled event -> SkippedDisabled (must not enter pending outbox).
+        db.record_milestone(
+            DEFAULT_REPO,
+            4242,
+            &Milestone::nixpkgs_unstable(),
+            false,
+            false,
+            t0 + Duration::seconds(5),
+        )
+        .unwrap();
+
+        // Two enabled non-baseline events -> Pending.
         let ev1 = db
             .record_milestone(
+                DEFAULT_REPO,
                 4242,
-                Milestone::PrNixpkgsUnstable,
+                &Milestone::nixos_unstable(),
                 false,
+                true,
                 t0 + Duration::seconds(10),
             )
             .unwrap()
             .unwrap();
         let ev2 = db
             .record_milestone(
+                DEFAULT_REPO,
                 4242,
-                Milestone::PrNixosUnstable,
+                &Milestone::branch("production"),
                 false,
+                true,
                 t0 + Duration::seconds(20),
             )
             .unwrap()
@@ -1019,20 +1526,17 @@ mod tests {
             vec![(item.clone(), ev1.clone()), (item.clone(), ev2.clone())]
         );
 
-        // Retry ev1 with a 60s backoff.
         let retry_at_1 = t0 + Duration::seconds(60);
         let attempts_1 = db
             .mark_event_retry(ev1.id, retry_at_1, "Discord HTTP 429")
             .unwrap();
         assert_eq!(attempts_1, 1);
 
-        // Before retry_at_1 (even by 1 nanosecond), only ev2 is due.
         let just_before = retry_at_1 - Duration::nanoseconds(1);
         let due_before = db.list_due_pending_events(just_before).unwrap();
         assert_eq!(due_before.len(), 1);
         assert_eq!(due_before[0].1.id, ev2.id);
 
-        // Exactly at retry_at_1, ev1 is due again alongside ev2, ordered by id ASC.
         let due_at_retry = db.list_due_pending_events(retry_at_1).unwrap();
         assert_eq!(due_at_retry.len(), 2);
         assert_eq!(due_at_retry[0].1.id, ev1.id);
@@ -1044,14 +1548,12 @@ mod tests {
         );
         assert_eq!(due_at_retry[1].1.id, ev2.id);
 
-        // Second retry increments attempts to 2.
         let retry_at_2 = t0 + Duration::seconds(180);
         let attempts_2 = db
             .mark_event_retry(ev1.id, retry_at_2, "Discord HTTP 503")
             .unwrap();
         assert_eq!(attempts_2, 2);
 
-        // Deliver ev1 and ev2.
         let delivered_at = retry_at_2 + Duration::seconds(5);
         db.mark_event_delivered(ev1.id, delivered_at).unwrap();
         db.mark_event_delivered(ev2.id, delivered_at).unwrap();
@@ -1062,7 +1564,16 @@ mod tests {
                 .is_empty()
         );
 
-        let milestones = db.get_item_milestones(4242).unwrap();
+        let milestones = db.get_item_milestones(DEFAULT_REPO, 4242).unwrap();
+        assert_eq!(milestones.len(), 4);
+        assert_eq!(
+            milestones[0].delivery_status,
+            DeliveryStatus::SkippedBaseline
+        );
+        assert_eq!(
+            milestones[1].delivery_status,
+            DeliveryStatus::SkippedDisabled
+        );
         let delivered_ev1 = milestones.iter().find(|m| m.id == ev1.id).unwrap();
         assert_eq!(delivered_ev1.delivery_status, DeliveryStatus::Delivered);
         assert_eq!(delivered_ev1.delivered_at, Some(delivered_at));
@@ -1072,51 +1583,74 @@ mod tests {
     }
 
     #[test]
-    fn branch_head_crud_and_upsert() {
+    fn branch_head_multi_repo_crud_and_case_insensitive_repo() {
         let db = Database::open_in_memory().unwrap();
-        assert_eq!(db.get_branch_head("nixpkgs-unstable").unwrap(), None);
+        assert_eq!(
+            db.get_branch_head(DEFAULT_REPO, "nixpkgs-unstable")
+                .unwrap(),
+            None
+        );
 
         let t0 = ts("2026-05-01T10:00:00Z");
-        let nixpkgs_v1 = BranchHead {
-            branch: "nixpkgs-unstable".to_string(),
+        let nixpkgs_main = BranchHead {
+            repo: DEFAULT_REPO.to_string(),
+            branch: "main".to_string(),
             head_sha: "1111111111111111111111111111111111111111".to_string(),
             etag: Some("W/\"ref-1\"".to_string()),
             checked_at: t0,
         };
-        let nixos_v1 = BranchHead {
-            branch: "nixos-unstable".to_string(),
+        let acme_main = BranchHead {
+            repo: ACME_REPO.to_string(),
+            branch: "main".to_string(),
             head_sha: "2222222222222222222222222222222222222222".to_string(),
             etag: None,
             checked_at: t0 + Duration::seconds(5),
         };
-
-        db.upsert_branch_head(&nixpkgs_v1).unwrap();
-        db.upsert_branch_head(&nixos_v1).unwrap();
-
-        assert_eq!(
-            db.get_branch_head("nixpkgs-unstable").unwrap(),
-            Some(nixpkgs_v1)
-        );
-        assert_eq!(
-            db.get_branch_head("nixos-unstable").unwrap(),
-            Some(nixos_v1.clone())
-        );
-
-        let nixpkgs_v2 = BranchHead {
-            branch: "nixpkgs-unstable".to_string(),
+        let acme_slash = BranchHead {
+            repo: ACME_REPO.to_string(),
+            branch: "release/2.0".to_string(),
             head_sha: "3333333333333333333333333333333333333333".to_string(),
+            etag: Some("W/\"ref-slash\"".to_string()),
+            checked_at: t0 + Duration::seconds(10),
+        };
+
+        db.upsert_branch_head(&nixpkgs_main).unwrap();
+        db.upsert_branch_head(&acme_main).unwrap();
+        db.upsert_branch_head(&acme_slash).unwrap();
+
+        // Same branch name "main" across two repos coexists cleanly.
+        assert_eq!(
+            db.get_branch_head("nixos/nixpkgs", "main").unwrap(),
+            Some(nixpkgs_main.clone())
+        );
+        assert_eq!(
+            db.get_branch_head("ACME/WEBAPP", "main").unwrap(),
+            Some(acme_main)
+        );
+        assert_eq!(
+            db.get_branch_head(ACME_REPO, "release/2.0").unwrap(),
+            Some(acme_slash)
+        );
+        // Branch names remain case-sensitive even though repo is case-insensitive.
+        assert_eq!(db.get_branch_head(ACME_REPO, "MAIN").unwrap(), None);
+
+        // Case-variant upsert updates existing (repo, branch) row in place.
+        let acme_main_v2 = BranchHead {
+            repo: "ACME/WEBAPP".to_string(),
+            branch: "main".to_string(),
+            head_sha: "4444444444444444444444444444444444444444".to_string(),
             etag: Some("W/\"ref-2\"".to_string()),
             checked_at: t0 + Duration::minutes(5),
         };
-        db.upsert_branch_head(&nixpkgs_v2).unwrap();
+        db.upsert_branch_head(&acme_main_v2).unwrap();
 
+        let fetched = db.get_branch_head(ACME_REPO, "main").unwrap().unwrap();
+        assert_eq!(fetched.repo, ACME_REPO);
+        assert_eq!(fetched.head_sha, "4444444444444444444444444444444444444444");
+        assert_eq!(fetched.etag.as_deref(), Some("W/\"ref-2\""));
         assert_eq!(
-            db.get_branch_head("nixpkgs-unstable").unwrap(),
-            Some(nixpkgs_v2)
-        );
-        assert_eq!(
-            db.get_branch_head("nixos-unstable").unwrap(),
-            Some(nixos_v1)
+            db.get_branch_head(DEFAULT_REPO, "main").unwrap(),
+            Some(nixpkgs_main)
         );
     }
 
@@ -1127,31 +1661,49 @@ mod tests {
         let t1 = ts("2026-05-01T10:00:00.000000002Z");
         let t2 = ts("2026-05-01T11:00:00.000000000Z");
 
-        let pr = sample_pr(500, TrackingStatus::Active, t0);
-        let issue = sample_issue(501, TrackingStatus::Completed, t0);
+        let pr = sample_pr_in(DEFAULT_REPO, 500, TrackingStatus::Active, t0);
+        let issue = sample_issue_in(HOME_MANAGER_REPO, 500, TrackingStatus::Completed, t0);
         assert!(db.upsert_item(&pr).unwrap());
         assert!(db.upsert_item(&issue).unwrap());
 
         let ev_oldest = db
-            .record_milestone(500, Milestone::PrMerged, true, t0)
+            .record_milestone(DEFAULT_REPO, 500, &Milestone::PrMerged, true, true, t0)
             .unwrap()
             .unwrap();
         let ev_mid_1 = db
-            .record_milestone(500, Milestone::PrNixpkgsUnstable, false, t1)
+            .record_milestone(
+                DEFAULT_REPO,
+                500,
+                &Milestone::nixpkgs_unstable(),
+                false,
+                false,
+                t1,
+            )
             .unwrap()
             .unwrap();
-        // Same timestamp t1 as ev_mid_1 -> higher id should sort ahead in DESC order.
         let ev_mid_2 = db
-            .record_milestone(501, Milestone::IssueClosed, false, t1)
+            .record_milestone(
+                HOME_MANAGER_REPO,
+                500,
+                &Milestone::IssueClosed,
+                false,
+                true,
+                t1,
+            )
             .unwrap()
             .unwrap();
         let ev_newest = db
-            .record_milestone(500, Milestone::PrNixosUnstable, false, t2)
+            .record_milestone(
+                DEFAULT_REPO,
+                500,
+                &Milestone::nixos_unstable(),
+                false,
+                true,
+                t2,
+            )
             .unwrap()
             .unwrap();
 
-        db.mark_event_retry(ev_mid_1.id, t2 + Duration::minutes(1), "timeout")
-            .unwrap();
         let delivered_at = t2 + Duration::seconds(30);
         db.mark_event_delivered(ev_newest.id, delivered_at).unwrap();
 
@@ -1160,11 +1712,14 @@ mod tests {
         let top_two = db.list_events(2).unwrap();
         assert_eq!(top_two.len(), 2);
         assert_eq!(top_two[0].id, ev_newest.id);
+        assert_eq!(top_two[0].repo, DEFAULT_REPO);
         assert_eq!(top_two[0].item_kind, ItemKind::Pr);
         assert_eq!(top_two[0].item_title, pr.title);
         assert_eq!(top_two[0].delivery_status, DeliveryStatus::Delivered);
         assert_eq!(top_two[0].delivered_at, Some(delivered_at));
+
         assert_eq!(top_two[1].id, ev_mid_2.id);
+        assert_eq!(top_two[1].repo, HOME_MANAGER_REPO);
         assert_eq!(top_two[1].item_kind, ItemKind::Issue);
         assert_eq!(top_two[1].item_title, issue.title);
 
@@ -1174,13 +1729,249 @@ mod tests {
             ids,
             vec![ev_newest.id, ev_mid_2.id, ev_mid_1.id, ev_oldest.id]
         );
-        assert_eq!(all[2].last_error.as_deref(), Some("timeout"));
+        assert_eq!(all[2].delivery_status, DeliveryStatus::SkippedDisabled);
+    }
+
+    #[test]
+    fn migrates_v1_database_in_place_to_v2_atomically() {
+        const V1_SCHEMA_SQL: &str = "
+        CREATE TABLE watched_items (
+            number INTEGER PRIMARY KEY,
+            kind TEXT NOT NULL CHECK (kind IN ('pr', 'issue')),
+            title TEXT NOT NULL,
+            html_url TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('open', 'closed')),
+            base_ref TEXT,
+            merge_commit_sha TEXT,
+            tracks_unstable INTEGER NOT NULL DEFAULT 0 CHECK (tracks_unstable IN (0, 1)),
+            tracking_status TEXT NOT NULL CHECK (tracking_status IN ('active', 'completed')),
+            etag TEXT,
+            added_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_watched_items_status_added
+            ON watched_items(tracking_status, added_at DESC, number DESC);
+
+        CREATE TABLE milestone_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_number INTEGER NOT NULL,
+            milestone TEXT NOT NULL CHECK (milestone IN (
+                'issue_closed',
+                'pr_closed',
+                'pr_merged',
+                'pr_nixpkgs_unstable',
+                'pr_nixos_unstable'
+            )),
+            is_baseline INTEGER NOT NULL DEFAULT 0 CHECK (is_baseline IN (0, 1)),
+            reached_at TEXT NOT NULL,
+            delivery_status TEXT NOT NULL CHECK (delivery_status IN (
+                'skipped_baseline',
+                'pending',
+                'delivered'
+            )),
+            delivery_attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at TEXT,
+            last_error TEXT,
+            delivered_at TEXT,
+            FOREIGN KEY(item_number) REFERENCES watched_items(number) ON DELETE CASCADE,
+            UNIQUE(item_number, milestone)
+        );
+        CREATE INDEX idx_milestone_events_item_order
+            ON milestone_events(item_number, reached_at ASC, id ASC);
+        CREATE INDEX idx_milestone_events_outbox
+            ON milestone_events(delivery_status, next_attempt_at, id ASC);
+        CREATE INDEX idx_milestone_events_log_order
+            ON milestone_events(reached_at DESC, id DESC);
+
+        CREATE TABLE branch_heads (
+            branch TEXT PRIMARY KEY,
+            head_sha TEXT NOT NULL,
+            etag TEXT,
+            checked_at TEXT NOT NULL
+        );
+        ";
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v1.db");
+
+        let t0 = ts("2026-04-01T10:00:00.000000000Z");
+        let t1 = ts("2026-04-01T11:00:00.000000000Z");
+        let t2 = ts("2026-04-01T12:00:00.000000000Z");
+
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
+                .unwrap();
+            raw.execute_batch(V1_SCHEMA_SQL).unwrap();
+
+            raw.execute(
+                "INSERT INTO watched_items (
+                     number, kind, title, html_url, state, base_ref, merge_commit_sha,
+                     tracks_unstable, tracking_status, etag, added_at, updated_at
+                 ) VALUES (
+                     351234, 'pr', 'hello: 2.12 -> 2.12.1',
+                     'https://github.com/NixOS/nixpkgs/pull/351234', 'closed', 'master',
+                     'deadbeef1234', 1, 'active', 'W/\"v1-pr\"', ?1, ?2
+                 )",
+                params![format_ts(t0), format_ts(t1)],
+            )
+            .unwrap();
+
+            raw.execute(
+                "INSERT INTO watched_items (
+                     number, kind, title, html_url, state, base_ref, merge_commit_sha,
+                     tracks_unstable, tracking_status, etag, added_at, updated_at
+                 ) VALUES (
+                     351235, 'issue', 'broken build on aarch64',
+                     'https://github.com/NixOS/nixpkgs/issues/351235', 'closed', NULL,
+                     NULL, 0, 'completed', NULL, ?1, ?2
+                 )",
+                params![format_ts(t0), format_ts(t2)],
+            )
+            .unwrap();
+
+            raw.execute(
+                "INSERT INTO milestone_events (
+                     id, item_number, milestone, is_baseline, reached_at,
+                     delivery_status, delivery_attempts, next_attempt_at, last_error, delivered_at
+                 ) VALUES
+                 (10, 351234, 'pr_merged', 1, ?1, 'skipped_baseline', 0, NULL, NULL, NULL),
+                 (11, 351234, 'pr_nixpkgs_unstable', 0, ?2, 'delivered', 1, NULL, NULL, ?2),
+                 (12, 351234, 'pr_nixos_unstable', 0, ?3, 'pending', 2, ?3, 'HTTP 502', NULL),
+                 (13, 351235, 'issue_closed', 0, ?3, 'delivered', 1, NULL, NULL, ?3)",
+                params![format_ts(t0), format_ts(t1), format_ts(t2)],
+            )
+            .unwrap();
+
+            raw.execute(
+                "INSERT INTO branch_heads (branch, head_sha, etag, checked_at)
+                 VALUES ('nixpkgs-unstable', 'aaaa1111', 'W/\"bh1\"', ?1),
+                        ('nixos-unstable', 'bbbb2222', NULL, ?2)",
+                params![format_ts(t1), format_ts(t2)],
+            )
+            .unwrap();
+        }
+
+        // Open with v2 Database: should migrate v1 -> v2 automatically!
+        let db = Database::open(&db_path).unwrap();
+
+        // Verify no _v1 tables remain and v2 indexes are attached.
+        {
+            let conn = db.lock().unwrap();
+            let leftover_v1: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%_v1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(leftover_v1, 0);
+
+            let v2_index_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN (
+                         'idx_watched_items_status_added',
+                         'idx_watched_items_repo_added',
+                         'idx_milestone_events_item_order',
+                         'idx_milestone_events_outbox',
+                         'idx_milestone_events_log_order'
+                     )",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(v2_index_count, 5);
+        }
+
+        // Verify migrated PR and its canonicalized branch:* milestones.
+        let (pr, pr_milestones) = db
+            .get_item_records("nixos/nixpkgs", 351234)
+            .unwrap()
+            .expect("migrated PR exists");
+        assert_eq!(pr.repo, DEFAULT_REPO);
+        assert!(pr.tracks_branches);
+        assert_eq!(pr.merge_commit_sha.as_deref(), Some("deadbeef1234"));
+        assert_eq!(pr_milestones.len(), 3);
+
+        assert_eq!(pr_milestones[0].id, 10);
+        assert_eq!(pr_milestones[0].repo, DEFAULT_REPO);
+        assert_eq!(pr_milestones[0].milestone, Milestone::PrMerged);
+        assert_eq!(
+            pr_milestones[0].delivery_status,
+            DeliveryStatus::SkippedBaseline
+        );
+
+        assert_eq!(pr_milestones[1].id, 11);
+        assert_eq!(pr_milestones[1].milestone, Milestone::nixpkgs_unstable());
+        assert_eq!(
+            pr_milestones[1].milestone.as_code(),
+            "branch:nixpkgs-unstable"
+        );
+        assert_eq!(pr_milestones[1].delivery_status, DeliveryStatus::Delivered);
+        assert_eq!(pr_milestones[1].delivered_at, Some(t1));
+
+        assert_eq!(pr_milestones[2].id, 12);
+        assert_eq!(pr_milestones[2].milestone, Milestone::nixos_unstable());
+        assert_eq!(
+            pr_milestones[2].milestone.as_code(),
+            "branch:nixos-unstable"
+        );
+        assert_eq!(pr_milestones[2].delivery_status, DeliveryStatus::Pending);
+        assert_eq!(pr_milestones[2].delivery_attempts, 2);
+        assert_eq!(pr_milestones[2].last_error.as_deref(), Some("HTTP 502"));
+
+        // Verify migrated issue.
+        let issue = db.get_item(DEFAULT_REPO, 351235).unwrap().unwrap();
+        assert!(!issue.tracks_branches);
+        assert_eq!(issue.tracking_status, TrackingStatus::Completed);
+
+        // Verify migrated branch_heads.
+        let bh = db
+            .get_branch_head("nixos/nixpkgs", "nixpkgs-unstable")
+            .unwrap()
+            .unwrap();
+        assert_eq!(bh.repo, DEFAULT_REPO);
+        assert_eq!(bh.head_sha, "aaaa1111");
+
+        // Verify new multi-repo item with colliding number 351234 and skipped_disabled works!
+        let hm_same_num = sample_pr_in(HOME_MANAGER_REPO, 351234, TrackingStatus::Active, t2);
+        assert!(db.upsert_item(&hm_same_num).unwrap());
+        let hm_muted = db
+            .record_milestone(
+                HOME_MANAGER_REPO,
+                351234,
+                &Milestone::branch("release-26.05"),
+                false,
+                false,
+                t2,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(hm_muted.delivery_status, DeliveryStatus::SkippedDisabled);
+
+        // Verify foreign-key cascade works on migrated rows.
+        assert!(db.remove_item(DEFAULT_REPO, 351235).unwrap());
+        assert!(
+            db.get_item_milestones(DEFAULT_REPO, 351235)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Re-opening migrated database is a clean no-op.
+        drop(db);
+        let reopened = Database::open(&db_path).unwrap();
+        assert_eq!(
+            reopened.get_item(HOME_MANAGER_REPO, 351234).unwrap(),
+            Some(hm_same_num)
+        );
+        assert!(reopened.get_item(DEFAULT_REPO, 351234).unwrap().is_some());
     }
 
     #[test]
     fn reports_parse_and_lock_poisoned_errors() {
         let db = Database::open_in_memory().unwrap();
         let bad_head = BranchHead {
+            repo: DEFAULT_REPO.to_string(),
             branch: "nixos-unstable".to_string(),
             head_sha: "abc".to_string(),
             etag: None,
@@ -1188,7 +1979,6 @@ mod tests {
         };
         db.upsert_branch_head(&bad_head).unwrap();
 
-        // Corrupt checked_at directly to exercise DbError::Parse.
         {
             let conn = db.lock().unwrap();
             conn.execute(
@@ -1197,10 +1987,11 @@ mod tests {
             )
             .unwrap();
         }
-        let err = db.get_branch_head("nixos-unstable").unwrap_err();
+        let err = db
+            .get_branch_head(DEFAULT_REPO, "nixos-unstable")
+            .unwrap_err();
         assert!(matches!(err, DbError::Parse(_)));
 
-        // Poison the mutex on a cloned handle and verify DbError::LockPoisoned.
         let poisoned_clone = db.clone();
         let _ = std::thread::spawn(move || {
             let _guard = poisoned_clone.conn.lock().unwrap();
@@ -1208,7 +1999,7 @@ mod tests {
         })
         .join();
 
-        let lock_err = db.get_item(1).unwrap_err();
+        let lock_err = db.get_item(DEFAULT_REPO, 1).unwrap_err();
         assert!(matches!(lock_err, DbError::LockPoisoned));
     }
 }

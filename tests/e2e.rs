@@ -1,17 +1,23 @@
 use std::collections::HashMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use nixpkgs_notifier::api;
 use nixpkgs_notifier::cli::{self, Commands};
+use nixpkgs_notifier::config::{
+    AppConfig, CliServeOverrides, FileConfig, resolve_client_api_url_with_env,
+};
 use nixpkgs_notifier::db::Database;
-use nixpkgs_notifier::domain::{ItemStatusFilter, TrackingStatus};
+use nixpkgs_notifier::domain::{
+    DEFAULT_REPO, DeliveryStatus, ItemStatusFilter, Milestone, PublicConfigResponse, TrackingStatus,
+};
 use nixpkgs_notifier::github::{GitHubApi, GitHubClient};
 use nixpkgs_notifier::notifier::{DiscordWebhookNotifier, Notifier};
 use nixpkgs_notifier::poller::{PollCycleReport, Poller};
@@ -25,6 +31,7 @@ const TEST_GITHUB_TOKEN: &str = "ghp_e2e_test_secret_token";
 
 #[derive(Debug, Clone)]
 struct MockPull {
+    repo: String,
     number: u64,
     title: String,
     state: String,
@@ -36,8 +43,9 @@ struct MockPull {
 }
 
 impl MockPull {
-    fn open(number: u64, title: &str, base_ref: &str) -> Self {
+    fn open(repo: &str, number: u64, title: &str, base_ref: &str) -> Self {
         Self {
+            repo: repo.to_string(),
             number,
             title: title.to_string(),
             state: "open".to_string(),
@@ -49,8 +57,15 @@ impl MockPull {
         }
     }
 
-    fn merged(number: u64, title: &str, base_ref: &str, merge_commit_sha: &str) -> Self {
+    fn merged(
+        repo: &str,
+        number: u64,
+        title: &str,
+        base_ref: &str,
+        merge_commit_sha: &str,
+    ) -> Self {
         Self {
+            repo: repo.to_string(),
             number,
             title: title.to_string(),
             state: "closed".to_string(),
@@ -63,16 +78,22 @@ impl MockPull {
     }
 
     fn html_url(&self) -> String {
-        format!("https://github.com/NixOS/nixpkgs/pull/{}", self.number)
+        format!("https://github.com/{}/pull/{}", self.repo, self.number)
     }
 
     fn etag(&self) -> String {
-        format!("\"pull-{}-v{}\"", self.number, self.version)
+        format!(
+            "\"pull-{}-{}-v{}\"",
+            self.repo.to_ascii_lowercase(),
+            self.number,
+            self.version
+        )
     }
 }
 
 #[derive(Debug, Clone)]
 struct MockIssue {
+    repo: String,
     number: u64,
     title: String,
     state: String,
@@ -80,8 +101,9 @@ struct MockIssue {
 }
 
 impl MockIssue {
-    fn open(number: u64, title: &str) -> Self {
+    fn open(repo: &str, number: u64, title: &str) -> Self {
         Self {
+            repo: repo.to_string(),
             number,
             title: title.to_string(),
             state: "open".to_string(),
@@ -90,11 +112,16 @@ impl MockIssue {
     }
 
     fn html_url(&self) -> String {
-        format!("https://github.com/NixOS/nixpkgs/issues/{}", self.number)
+        format!("https://github.com/{}/issues/{}", self.repo, self.number)
     }
 
     fn etag(&self) -> String {
-        format!("\"issue-{}-v{}\"", self.number, self.version)
+        format!(
+            "\"issue-{}-{}-v{}\"",
+            self.repo.to_ascii_lowercase(),
+            self.number,
+            self.version
+        )
     }
 }
 
@@ -112,72 +139,81 @@ impl MockBranch {
         }
     }
 
-    fn etag(&self, branch: &str) -> String {
-        format!("\"branch-{branch}-v{}\"", self.version)
+    fn etag(&self, repo_key: &str, branch: &str) -> String {
+        format!("\"branch-{repo_key}-{branch}-v{}\"", self.version)
     }
 }
 
 #[derive(Debug)]
 struct MockGitHubState {
     expected_token: String,
-    pulls: HashMap<u64, MockPull>,
-    issues: HashMap<u64, MockIssue>,
-    branches: HashMap<String, MockBranch>,
-    compare_status: HashMap<(String, String), String>,
+    pulls: HashMap<(String, u64), MockPull>,
+    issues: HashMap<(String, u64), MockIssue>,
+    branches: HashMap<(String, String), MockBranch>,
+    compare_status: HashMap<(String, String, String), String>,
     not_modified_hits: usize,
+    branch_api_calls: HashMap<String, usize>,
 }
 
 impl MockGitHubState {
     fn new(expected_token: &str) -> Self {
-        let mut branches = HashMap::new();
-        branches.insert(
-            "nixpkgs-unstable".to_string(),
-            MockBranch::new("head-nixpkgs-unstable-v1"),
-        );
-        branches.insert(
-            "nixos-unstable".to_string(),
-            MockBranch::new("head-nixos-unstable-v1"),
-        );
-
-        Self {
+        let mut state = Self {
             expected_token: expected_token.to_string(),
             pulls: HashMap::new(),
             issues: HashMap::new(),
-            branches,
+            branches: HashMap::new(),
             compare_status: HashMap::new(),
             not_modified_hits: 0,
-        }
+            branch_api_calls: HashMap::new(),
+        };
+        state.set_branch(DEFAULT_REPO, "nixpkgs-unstable", "head-nixpkgs-unstable-v1");
+        state.set_branch(DEFAULT_REPO, "nixos-unstable", "head-nixos-unstable-v1");
+        state
     }
 
     fn insert_pull(&mut self, pull: MockPull) {
-        self.pulls.insert(pull.number, pull);
+        let key = (pull.repo.to_ascii_lowercase(), pull.number);
+        self.pulls.insert(key, pull);
     }
 
     fn insert_issue(&mut self, issue: MockIssue) {
-        self.issues.insert(issue.number, issue);
+        let key = (issue.repo.to_ascii_lowercase(), issue.number);
+        self.issues.insert(key, issue);
     }
 
-    fn set_compare(&mut self, branch: &str, commit_sha: &str, status: &str) {
-        self.compare_status.insert(
-            (branch.to_string(), commit_sha.to_string()),
-            status.to_string(),
+    fn set_branch(&mut self, repo: &str, branch: &str, head_sha: &str) {
+        self.branches.insert(
+            (repo.to_ascii_lowercase(), branch.to_string()),
+            MockBranch::new(head_sha),
         );
     }
 
-    fn advance_branch(&mut self, branch: &str, new_head_sha: &str) {
+    fn advance_branch(&mut self, repo: &str, branch: &str, new_head_sha: &str) {
         let entry = self
             .branches
-            .entry(branch.to_string())
+            .entry((repo.to_ascii_lowercase(), branch.to_string()))
             .or_insert_with(|| MockBranch::new(new_head_sha));
         entry.head_sha = new_head_sha.to_string();
         entry.version += 1;
     }
 
-    fn merge_pull(&mut self, number: u64, merge_commit_sha: &str) {
+    fn set_compare(&mut self, repo: &str, branch: &str, commit_sha: &str, status: &str) {
+        self.compare_status.insert(
+            (
+                repo.to_ascii_lowercase(),
+                branch.to_string(),
+                commit_sha.to_string(),
+            ),
+            status.to_string(),
+        );
+    }
+
+    fn merge_pull(&mut self, repo: &str, number: u64, merge_commit_sha: &str) {
+        let key = (repo.to_ascii_lowercase(), number);
         let pull = self
             .pulls
-            .get_mut(&number)
-            .unwrap_or_else(|| panic!("mock PR #{number} does not exist"));
+            .get_mut(&key)
+            .unwrap_or_else(|| panic!("mock PR {repo}#{number} does not exist"));
         pull.state = "closed".to_string();
         pull.merged = true;
         pull.merged_at = Some("2026-06-02T14:30:00Z".to_string());
@@ -185,11 +221,12 @@ impl MockGitHubState {
         pull.version += 1;
     }
 
-    fn close_pull_unmerged(&mut self, number: u64) {
+    fn close_pull_unmerged(&mut self, repo: &str, number: u64) {
+        let key = (repo.to_ascii_lowercase(), number);
         let pull = self
             .pulls
-            .get_mut(&number)
-            .unwrap_or_else(|| panic!("mock PR #{number} does not exist"));
+            .get_mut(&key)
+            .unwrap_or_else(|| panic!("mock PR {repo}#{number} does not exist"));
         pull.state = "closed".to_string();
         pull.merged = false;
         pull.merged_at = None;
@@ -197,13 +234,21 @@ impl MockGitHubState {
         pull.version += 1;
     }
 
-    fn close_issue(&mut self, number: u64) {
+    fn close_issue(&mut self, repo: &str, number: u64) {
+        let key = (repo.to_ascii_lowercase(), number);
         let issue = self
             .issues
-            .get_mut(&number)
-            .unwrap_or_else(|| panic!("mock issue #{number} does not exist"));
+            .get_mut(&key)
+            .unwrap_or_else(|| panic!("mock issue {repo}#{number} does not exist"));
         issue.state = "closed".to_string();
         issue.version += 1;
+    }
+
+    fn branch_api_calls_for_repo(&self, repo: &str) -> usize {
+        self.branch_api_calls
+            .get(&repo.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -236,7 +281,7 @@ fn verify_github_headers(headers: &HeaderMap, expected_token: &str) -> Result<()
 
 async fn handle_github_issue(
     State(state): State<Arc<Mutex<MockGitHubState>>>,
-    Path(number): Path<u64>,
+    AxumPath((owner, repo, number)): AxumPath<(String, String, u64)>,
     headers: HeaderMap,
 ) -> Response {
     let mut guard = state.lock().unwrap();
@@ -244,11 +289,12 @@ async fn handle_github_issue(
         return resp;
     }
 
+    let repo_key = format!("{owner}/{repo}").to_ascii_lowercase();
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok());
 
-    if let Some(issue) = guard.issues.get(&number).cloned() {
+    if let Some(issue) = guard.issues.get(&(repo_key.clone(), number)).cloned() {
         let etag = issue.etag();
         if if_none_match == Some(etag.as_str()) {
             guard.not_modified_hits += 1;
@@ -267,7 +313,7 @@ async fn handle_github_issue(
             .into_response();
     }
 
-    if let Some(pull) = guard.pulls.get(&number).cloned() {
+    if let Some(pull) = guard.pulls.get(&(repo_key, number)).cloned() {
         let etag = pull.etag();
         if if_none_match == Some(etag.as_str()) {
             guard.not_modified_hits += 1;
@@ -282,7 +328,7 @@ async fn handle_github_issue(
                 "html_url": pull.html_url(),
                 "state": pull.state,
                 "pull_request": {
-                    "url": format!("https://api.github.com/repos/NixOS/nixpkgs/pulls/{}", pull.number)
+                    "url": format!("https://api.github.com/repos/{}/pulls/{}", pull.repo, pull.number)
                 }
             })),
         )
@@ -298,7 +344,7 @@ async fn handle_github_issue(
 
 async fn handle_github_pull(
     State(state): State<Arc<Mutex<MockGitHubState>>>,
-    Path(number): Path<u64>,
+    AxumPath((owner, repo, number)): AxumPath<(String, String, u64)>,
     headers: HeaderMap,
 ) -> Response {
     let mut guard = state.lock().unwrap();
@@ -306,11 +352,12 @@ async fn handle_github_pull(
         return resp;
     }
 
+    let repo_key = format!("{owner}/{repo}").to_ascii_lowercase();
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok());
 
-    if let Some(pull) = guard.pulls.get(&number).cloned() {
+    if let Some(pull) = guard.pulls.get(&(repo_key, number)).cloned() {
         let etag = pull.etag();
         if if_none_match == Some(etag.as_str()) {
             guard.not_modified_hits += 1;
@@ -342,7 +389,7 @@ async fn handle_github_pull(
 
 async fn handle_github_branch_ref(
     State(state): State<Arc<Mutex<MockGitHubState>>>,
-    Path(branch): Path<String>,
+    AxumPath((owner, repo, branch)): AxumPath<(String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
     let mut guard = state.lock().unwrap();
@@ -350,12 +397,20 @@ async fn handle_github_branch_ref(
         return resp;
     }
 
+    let repo_key = format!("{owner}/{repo}").to_ascii_lowercase();
+    let branch = branch.trim_start_matches('/').to_string();
+    *guard.branch_api_calls.entry(repo_key.clone()).or_insert(0) += 1;
+
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok());
 
-    if let Some(branch_state) = guard.branches.get(&branch).cloned() {
-        let etag = branch_state.etag(&branch);
+    if let Some(branch_state) = guard
+        .branches
+        .get(&(repo_key.clone(), branch.clone()))
+        .cloned()
+    {
+        let etag = branch_state.etag(&repo_key, &branch);
         if if_none_match == Some(etag.as_str()) {
             guard.not_modified_hits += 1;
             return StatusCode::NOT_MODIFIED.into_response();
@@ -383,14 +438,17 @@ async fn handle_github_branch_ref(
 
 async fn handle_github_compare(
     State(state): State<Arc<Mutex<MockGitHubState>>>,
-    Path(spec): Path<String>,
+    AxumPath((owner, repo, spec)): AxumPath<(String, String, String)>,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    let guard = state.lock().unwrap();
+    let mut guard = state.lock().unwrap();
     if let Err(resp) = verify_github_headers(&headers, &guard.expected_token) {
         return resp;
     }
+
+    let repo_key = format!("{owner}/{repo}").to_ascii_lowercase();
+    *guard.branch_api_calls.entry(repo_key.clone()).or_insert(0) += 1;
 
     if query.get("per_page").map(String::as_str) != Some("1")
         || query.get("page").map(String::as_str) != Some("2")
@@ -412,7 +470,7 @@ async fn handle_github_compare(
 
     let status = guard
         .compare_status
-        .get(&(branch.to_string(), commit_sha.to_string()))
+        .get(&(repo_key, branch.to_string(), commit_sha.to_string()))
         .map(String::as_str)
         .unwrap_or("diverged");
 
@@ -458,12 +516,16 @@ struct ParsedEmbed {
     title: String,
     url: String,
     description: String,
+    color: u64,
+    repository: String,
     kind: String,
     milestone: String,
     tracker: Option<String>,
+    raw_json: String,
 }
 
 fn extract_embed(payload: &Value) -> ParsedEmbed {
+    let raw_json = serde_json::to_string(payload).expect("serialize Discord payload");
     let embeds = payload["embeds"]
         .as_array()
         .expect("Discord payload must contain embeds array");
@@ -474,6 +536,7 @@ fn extract_embed(payload: &Value) -> ParsedEmbed {
         .as_array()
         .expect("embed must contain fields array");
 
+    let mut repository = None;
     let mut kind = None;
     let mut milestone = None;
     let mut tracker = None;
@@ -481,6 +544,7 @@ fn extract_embed(payload: &Value) -> ParsedEmbed {
         let name = field["name"].as_str().expect("field name must be string");
         let val = field["value"].as_str().expect("field value must be string");
         match name {
+            "Repository" => repository = Some(val.to_string()),
             "Kind" => kind = Some(val.to_string()),
             "Milestone" => milestone = Some(val.to_string()),
             "Tracker" => tracker = Some(val.to_string()),
@@ -501,14 +565,18 @@ fn extract_embed(payload: &Value) -> ParsedEmbed {
             .as_str()
             .expect("embed description must be string")
             .to_string(),
+        color: embed["color"].as_u64().expect("embed color must be u64"),
+        repository: repository.expect("Repository field required"),
         kind: kind.expect("Kind field required"),
         milestone: milestone.expect("Milestone field required"),
         tracker,
+        raw_json,
     }
 }
 
 struct E2eHarness {
     _temp_dir: TempDir,
+    config_path: Option<PathBuf>,
     github_state: Arc<Mutex<MockGitHubState>>,
     discord_state: Arc<Mutex<MockDiscordState>>,
     poller: Arc<Poller>,
@@ -528,15 +596,43 @@ impl Drop for E2eHarness {
 
 impl E2eHarness {
     async fn start(initial_github: MockGitHubState, initial_429s: usize) -> Self {
+        Self::start_internal(initial_github, initial_429s, None).await
+    }
+
+    async fn start_with_toml(
+        initial_github: MockGitHubState,
+        initial_429s: usize,
+        extra_toml: &str,
+    ) -> Self {
+        Self::start_internal(initial_github, initial_429s, Some(extra_toml)).await
+    }
+
+    async fn start_internal(
+        initial_github: MockGitHubState,
+        initial_429s: usize,
+        extra_toml: Option<&str>,
+    ) -> Self {
         let temp_dir = tempfile::tempdir().expect("create temporary test directory");
 
-        // 1. Real local TCP Mock GitHub API server.
+        // 1. Real local TCP Mock GitHub API server with multi-repo v2 endpoints.
         let github_state = Arc::new(Mutex::new(initial_github));
         let github_router = Router::new()
-            .route("/issues/{number}", get(handle_github_issue))
-            .route("/pulls/{number}", get(handle_github_pull))
-            .route("/git/ref/heads/{branch}", get(handle_github_branch_ref))
-            .route("/compare/{spec}", get(handle_github_compare))
+            .route(
+                "/repos/{owner}/{repo}/issues/{number}",
+                get(handle_github_issue),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{number}",
+                get(handle_github_pull),
+            )
+            .route(
+                "/repos/{owner}/{repo}/git/ref/heads/{*branch}",
+                get(handle_github_branch_ref),
+            )
+            .route(
+                "/repos/{owner}/{repo}/compare/{spec}",
+                get(handle_github_compare),
+            )
             .with_state(Arc::clone(&github_state));
 
         let github_listener = TcpListener::bind("127.0.0.1:0")
@@ -567,39 +663,84 @@ impl E2eHarness {
         });
         let discord_webhook_url = format!("http://{discord_addr}/webhook");
 
-        // 3. Real tempfile SQLite DB, secret files, GitHubClient, DiscordWebhookNotifier, Poller, and Axum daemon.
-        let db_path = temp_dir.path().join("state.db");
-        let github_token_file = temp_dir.path().join("github-token");
-        let discord_webhook_file = temp_dir.path().join("discord-webhook-url");
-
-        fs::write(&github_token_file, format!("  {TEST_GITHUB_TOKEN}  \n"))
-            .expect("write GitHub token file");
-        fs::write(&discord_webhook_file, format!("  {discord_webhook_url}\n"))
-            .expect("write Discord webhook file");
-
-        let db = Database::open(&db_path).expect("open tempfile SQLite database");
-        let github_client =
-            GitHubClient::from_token_file(&github_base_url, Some(&github_token_file))
-                .expect("build GitHubClient from token file");
-        let discord_notifier = DiscordWebhookNotifier::from_webhook_file(&discord_webhook_file)
-            .expect("build DiscordWebhookNotifier from webhook file");
-
-        let github: Arc<dyn GitHubApi> = Arc::new(github_client);
-        let notifier: Arc<dyn Notifier> = Arc::new(discord_notifier);
-        let poller = Arc::new(Poller::new(db, github, notifier));
-
-        let daemon_router = api::build_router(Arc::<Poller>::clone(&poller));
+        // 3. Bind daemon TCP socket up front so TOML `listen` matches the real socket address.
         let daemon_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind daemon HTTP listener");
         let daemon_addr = daemon_listener.local_addr().expect("daemon local addr");
+        let daemon_url = format!("http://{daemon_addr}");
+
+        // 4. Write secret files, resolve AppConfig (either zero-config or from real TOML file),
+        //    and initialize SQLite DB, GitHubClient, DiscordWebhookNotifier, Poller, and Axum daemon.
+        let db_path = temp_dir.path().join("state.db");
+
+        let (app_config, config_path) = if let Some(extra) = extra_toml {
+            let toml_path = temp_dir.path().join("config.toml");
+            let full_toml = format!(
+                "listen = '{daemon_addr}'\n\
+                 db_path = '{}'\n\
+                 discord_webhook_url = '{discord_webhook_url}'\n\
+                 github_token = '{TEST_GITHUB_TOKEN}'\n\
+                 {extra}\n",
+                db_path.display(),
+            );
+            fs::write(&toml_path, full_toml).expect("write temporary TOML config file");
+
+            let parsed_file =
+                FileConfig::load_from_path(&toml_path).expect("FileConfig::load_from_path");
+            assert_eq!(
+                parsed_file.listen.as_deref(),
+                Some(daemon_addr.to_string().as_str())
+            );
+
+            let cfg = AppConfig::resolve_with_env(
+                CliServeOverrides {
+                    config_file: Some(toml_path.clone()),
+                    ..Default::default()
+                },
+                |_| None,
+            )
+            .expect("resolve AppConfig from TOML file");
+            (cfg, Some(toml_path))
+        } else {
+            let cfg = AppConfig::resolve_with_env(
+                CliServeOverrides {
+                    listen: Some(daemon_addr.to_string()),
+                    db_path: Some(db_path.clone()),
+                    discord_webhook_url: Some(discord_webhook_url),
+                    github_token: Some(TEST_GITHUB_TOKEN.to_string()),
+                    ..Default::default()
+                },
+                |_| None,
+            )
+            .expect("resolve default zero-config AppConfig");
+            (cfg, None)
+        };
+
+        let db = Database::open(&app_config.db_path).expect("open tempfile SQLite database");
+        let github_token = app_config
+            .load_github_token()
+            .expect("load GitHub token from AppConfig");
+        let github_client =
+            GitHubClient::new(&github_base_url, github_token).expect("build GitHubClient");
+        let resolved_webhook_url = app_config
+            .load_discord_webhook_url()
+            .expect("load Discord webhook URL from AppConfig");
+        let discord_notifier = DiscordWebhookNotifier::new(resolved_webhook_url)
+            .expect("build DiscordWebhookNotifier");
+
+        let github: Arc<dyn GitHubApi> = Arc::new(github_client);
+        let notifier: Arc<dyn Notifier> = Arc::new(discord_notifier);
+        let poller = Arc::new(Poller::new(db, github, notifier, Arc::new(app_config)));
+
+        let daemon_router = api::build_router(Arc::<Poller>::clone(&poller));
         let daemon_task = tokio::spawn(async move {
             let _ = axum::serve(daemon_listener, daemon_router).await;
         });
-        let daemon_url = format!("http://{daemon_addr}");
 
         Self {
             _temp_dir: temp_dir,
+            config_path,
             github_state,
             discord_state,
             poller,
@@ -608,6 +749,12 @@ impl E2eHarness {
             discord_task,
             daemon_task,
         }
+    }
+
+    fn config_path(&self) -> &Path {
+        self.config_path
+            .as_deref()
+            .expect("harness was started with a TOML config file")
     }
 
     async fn run_cli(&self, command: Commands) -> String {
@@ -632,30 +779,37 @@ impl E2eHarness {
 async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
     let mut initial_github = MockGitHubState::new(TEST_GITHUB_TOKEN);
 
-    // PR #100: already merged into master, already in nixpkgs-unstable, NOT yet in nixos-unstable.
+    // NixOS/nixpkgs#100: already merged into master, already in nixpkgs-unstable, NOT yet in nixos-unstable.
     initial_github.insert_pull(MockPull::merged(
+        DEFAULT_REPO,
         100,
         "ripgrep: 14.1.0 -> 14.1.1",
         "master",
         "sha100",
     ));
-    initial_github.set_compare("nixpkgs-unstable", "sha100", "behind");
-    initial_github.set_compare("nixos-unstable", "sha100", "diverged");
+    initial_github.set_compare(DEFAULT_REPO, "nixpkgs-unstable", "sha100", "behind");
+    initial_github.set_compare(DEFAULT_REPO, "nixos-unstable", "sha100", "diverged");
 
-    // PR #101: open PR targeting master.
-    initial_github.insert_pull(MockPull::open(101, "bat: 0.24.0 -> 0.25.0", "master"));
-    initial_github.set_compare("nixpkgs-unstable", "sha101", "diverged");
-    initial_github.set_compare("nixos-unstable", "sha101", "diverged");
+    // NixOS/nixpkgs#101: open PR targeting master.
+    initial_github.insert_pull(MockPull::open(
+        DEFAULT_REPO,
+        101,
+        "bat: 0.24.0 -> 0.25.0",
+        "master",
+    ));
+    initial_github.set_compare(DEFAULT_REPO, "nixpkgs-unstable", "sha101", "diverged");
+    initial_github.set_compare(DEFAULT_REPO, "nixos-unstable", "sha101", "diverged");
 
-    // Issue #102: open issue.
+    // NixOS/nixpkgs#102: open issue.
     initial_github.insert_issue(MockIssue::open(
+        DEFAULT_REPO,
         102,
         "nixos/systemd: unit ordering regression",
     ));
 
     let harness = E2eHarness::start(initial_github, 0).await;
 
-    // Verify daemon health endpoint over TCP.
+    // Verify daemon health and zero-config GET /api/v1/config over TCP.
     let health_resp: Value = reqwest::get(format!("{}/api/v1/health", harness.daemon_url))
         .await
         .expect("call daemon health endpoint")
@@ -663,6 +817,20 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
         .await
         .expect("decode daemon health JSON");
     assert_eq!(health_resp, json!({ "status": "ok" }));
+
+    let public_cfg: PublicConfigResponse =
+        reqwest::get(format!("{}/api/v1/config", harness.daemon_url))
+            .await
+            .expect("call GET /api/v1/config")
+            .json()
+            .await
+            .expect("decode PublicConfigResponse");
+    assert_eq!(public_cfg.default_repo, "NixOS/nixpkgs");
+    assert_eq!(
+        public_cfg.default_rule.branches,
+        vec!["nixpkgs-unstable", "nixos-unstable"]
+    );
+    assert!(public_cfg.repos.is_empty());
 
     // -------------------------------------------------------------------------
     // 1. Seed + CLI Add
@@ -677,25 +845,31 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
 
     let add_pr_output = harness
         .run_cli(Commands::Add {
-            input: "https://github.com/NixOS/nixpkgs/pull/101".into(),
+            input: "#101".into(),
         })
         .await;
     assert!(
-        add_pr_output.contains("Watching #101 (pr): bat: 0.24.0 -> 0.25.0"),
+        add_pr_output.contains("Watching NixOS/nixpkgs#101 (pr): bat: 0.24.0 -> 0.25.0"),
         "unexpected add PR output:\n{add_pr_output}"
     );
     assert!(
         add_pr_output.contains("Status: active (state: open, base: master)"),
         "unexpected add PR status line:\n{add_pr_output}"
     );
+    assert!(
+        add_pr_output.contains("Target branches: nixpkgs-unstable, nixos-unstable"),
+        "expected nixpkgs target branches:\n{add_pr_output}"
+    );
 
     let add_issue_output = harness
         .run_cli(Commands::Add {
-            input: "#102".into(),
+            input: "https://github.com/NixOS/nixpkgs/issues/102".into(),
         })
         .await;
     assert!(
-        add_issue_output.contains("Watching #102 (issue): nixos/systemd: unit ordering regression"),
+        add_issue_output.contains(
+            "Watching NixOS/nixpkgs#102 (issue): nixos/systemd: unit ordering regression"
+        ),
         "unexpected add issue output:\n{add_issue_output}"
     );
     assert!(
@@ -712,13 +886,23 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
     let active_list = harness
         .run_cli(Commands::List {
             status: ItemStatusFilter::Active,
+            repo: None,
         })
         .await;
-    assert!(active_list.contains("#100"), "missing #100:\n{active_list}");
-    assert!(active_list.contains("#101"), "missing #101:\n{active_list}");
-    assert!(active_list.contains("#102"), "missing #102:\n{active_list}");
     assert!(
-        active_list.contains("pr_merged") && active_list.contains("pr_nixpkgs_unstable"),
+        active_list.contains("NixOS/nixpkgs#100"),
+        "missing NixOS/nixpkgs#100:\n{active_list}"
+    );
+    assert!(
+        active_list.contains("NixOS/nixpkgs#101"),
+        "missing NixOS/nixpkgs#101:\n{active_list}"
+    );
+    assert!(
+        active_list.contains("NixOS/nixpkgs#102"),
+        "missing NixOS/nixpkgs#102:\n{active_list}"
+    );
+    assert!(
+        active_list.contains("pr_merged,branch:nixpkgs-unstable"),
         "expected #100 baseline milestones in active list:\n{active_list}"
     );
 
@@ -727,10 +911,10 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
     // -------------------------------------------------------------------------
     {
         let mut gh = harness.github_state.lock().unwrap();
-        gh.advance_branch("nixos-unstable", "head-nixos-unstable-v2");
-        gh.set_compare("nixos-unstable", "sha100", "behind");
-        gh.merge_pull(101, "sha101");
-        gh.close_issue(102);
+        gh.advance_branch(DEFAULT_REPO, "nixos-unstable", "head-nixos-unstable-v2");
+        gh.set_compare(DEFAULT_REPO, "nixos-unstable", "sha100", "behind");
+        gh.merge_pull(DEFAULT_REPO, 101, "sha101");
+        gh.close_issue(DEFAULT_REPO, 102);
     }
 
     let report = harness
@@ -752,12 +936,17 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
         .iter()
         .find(|e| e.url == "https://github.com/NixOS/nixpkgs/pull/100")
         .expect("missing Discord embed for PR #100");
-    assert_eq!(embed_100.title, "#100: ripgrep: 14.1.0 -> 14.1.1");
+    assert_eq!(
+        embed_100.title,
+        "NixOS/nixpkgs#100: ripgrep: 14.1.0 -> 14.1.1"
+    );
+    assert_eq!(embed_100.repository, "NixOS/nixpkgs");
     assert_eq!(embed_100.kind, "PR");
-    assert_eq!(embed_100.milestone, "pr_nixos_unstable");
+    assert_eq!(embed_100.milestone, "branch:nixos-unstable");
+    assert_eq!(embed_100.color, 0x238636);
     assert_eq!(
         embed_100.tracker.as_deref(),
-        Some("https://nixpk.gs/pr-tracker.html?pr=100")
+        Some("[nixpk.gs PR tracker](https://nixpk.gs/pr-tracker.html?pr=100)")
     );
     assert!(
         embed_100.description.contains("Landed in nixos-unstable"),
@@ -769,12 +958,14 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
         .iter()
         .find(|e| e.url == "https://github.com/NixOS/nixpkgs/pull/101")
         .expect("missing Discord embed for PR #101");
-    assert_eq!(embed_101.title, "#101: bat: 0.24.0 -> 0.25.0");
+    assert_eq!(embed_101.title, "NixOS/nixpkgs#101: bat: 0.24.0 -> 0.25.0");
+    assert_eq!(embed_101.repository, "NixOS/nixpkgs");
     assert_eq!(embed_101.kind, "PR");
     assert_eq!(embed_101.milestone, "pr_merged");
+    assert_eq!(embed_101.color, 0x8957E5);
     assert_eq!(
         embed_101.tracker.as_deref(),
-        Some("https://nixpk.gs/pr-tracker.html?pr=101")
+        Some("[nixpk.gs PR tracker](https://nixpk.gs/pr-tracker.html?pr=101)")
     );
     assert!(
         embed_101.description.contains("Pull request merged"),
@@ -788,10 +979,12 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
         .expect("missing Discord embed for Issue #102");
     assert_eq!(
         embed_102.title,
-        "#102: nixos/systemd: unit ordering regression"
+        "NixOS/nixpkgs#102: nixos/systemd: unit ordering regression"
     );
+    assert_eq!(embed_102.repository, "NixOS/nixpkgs");
     assert_eq!(embed_102.kind, "Issue");
     assert_eq!(embed_102.milestone, "issue_closed");
+    assert_eq!(embed_102.color, 0x6E7681);
     assert_eq!(embed_102.tracker, None);
     assert!(
         embed_102.description.contains("Issue closed"),
@@ -803,32 +996,35 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
     let completed_list = harness
         .run_cli(Commands::List {
             status: ItemStatusFilter::Completed,
+            repo: None,
         })
         .await;
     assert!(
-        completed_list.contains("#100"),
+        completed_list.contains("NixOS/nixpkgs#100"),
         "expected #100 in completed list:\n{completed_list}"
     );
     assert!(
-        completed_list.contains("#102"),
+        completed_list.contains("NixOS/nixpkgs#102"),
         "expected #102 in completed list:\n{completed_list}"
     );
     assert!(
-        !completed_list.contains("#101"),
+        !completed_list.contains("NixOS/nixpkgs#101"),
         "#101 must not be completed yet:\n{completed_list}"
     );
 
     let active_after_poll = harness
         .run_cli(Commands::List {
             status: ItemStatusFilter::Active,
+            repo: None,
         })
         .await;
     assert!(
-        active_after_poll.contains("#101"),
+        active_after_poll.contains("NixOS/nixpkgs#101"),
         "expected #101 to remain active:\n{active_after_poll}"
     );
     assert!(
-        !active_after_poll.contains("#100") && !active_after_poll.contains("#102"),
+        !active_after_poll.contains("NixOS/nixpkgs#100")
+            && !active_after_poll.contains("NixOS/nixpkgs#102"),
         "completed items must not appear in active list:\n{active_after_poll}"
     );
 
@@ -837,7 +1033,7 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
         harness
             .poller
             .database()
-            .get_item(100)
+            .get_item(DEFAULT_REPO, 100)
             .unwrap()
             .unwrap()
             .tracking_status,
@@ -847,7 +1043,7 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
         harness
             .poller
             .database()
-            .get_item(101)
+            .get_item(DEFAULT_REPO, 101)
             .unwrap()
             .unwrap()
             .tracking_status,
@@ -857,7 +1053,7 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
         harness
             .poller
             .database()
-            .get_item(102)
+            .get_item(DEFAULT_REPO, 102)
             .unwrap()
             .unwrap()
             .tracking_status,
@@ -865,7 +1061,7 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
     );
 
     // -------------------------------------------------------------------------
-    // 3. CLI Events & Remove
+    // 3. CLI Events & Remove (bare number)
     // -------------------------------------------------------------------------
     let events_output = harness.run_cli(Commands::Events { limit: 20 }).await;
     assert!(
@@ -879,39 +1075,454 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
         })
     };
     assert!(
-        has_event_row("#100", "pr_nixos_unstable", "delivered"),
-        "missing delivered #100 pr_nixos_unstable row:\n{events_output}"
+        has_event_row("NixOS/nixpkgs#100", "branch:nixos-unstable", "delivered"),
+        "missing delivered NixOS/nixpkgs#100 branch:nixos-unstable row:\n{events_output}"
     );
     assert!(
-        has_event_row("#101", "pr_merged", "delivered"),
-        "missing delivered #101 pr_merged row:\n{events_output}"
+        has_event_row("NixOS/nixpkgs#101", "pr_merged", "delivered"),
+        "missing delivered NixOS/nixpkgs#101 pr_merged row:\n{events_output}"
     );
     assert!(
-        has_event_row("#102", "issue_closed", "delivered"),
-        "missing delivered #102 issue_closed row:\n{events_output}"
+        has_event_row("NixOS/nixpkgs#102", "issue_closed", "delivered"),
+        "missing delivered NixOS/nixpkgs#102 issue_closed row:\n{events_output}"
     );
     assert!(
-        has_event_row("#100", "pr_merged", "skipped_baseline")
-            && has_event_row("#100", "pr_nixpkgs_unstable", "skipped_baseline"),
-        "missing skipped_baseline rows for #100:\n{events_output}"
+        has_event_row("NixOS/nixpkgs#100", "pr_merged", "skipped_baseline")
+            && has_event_row(
+                "NixOS/nixpkgs#100",
+                "branch:nixpkgs-unstable",
+                "skipped_baseline"
+            ),
+        "missing skipped_baseline rows for NixOS/nixpkgs#100:\n{events_output}"
     );
 
-    let remove_output = harness.run_cli(Commands::Remove { number: 101 }).await;
+    let remove_output = harness
+        .run_cli(Commands::Remove {
+            target: "101".into(),
+        })
+        .await;
     assert_eq!(remove_output, "Removed item #101.\n");
 
     let active_after_remove = harness
         .run_cli(Commands::List {
             status: ItemStatusFilter::Active,
+            repo: None,
         })
         .await;
     assert_eq!(active_after_remove, "No watched items.\n");
 }
 
 #[tokio::test]
+async fn e2e_multi_repo_toml_config_custom_branches_selective_muting_and_unconfigured_repo() {
+    const ACME_REPO: &str = "acme/webapp";
+    const AXUM_REPO: &str = "tokio-rs/axum";
+
+    let mut initial_github = MockGitHubState::new(TEST_GITHUB_TOKEN);
+    initial_github.set_branch(ACME_REPO, "staging", "acme-staging-head-v1");
+    initial_github.set_branch(ACME_REPO, "production", "acme-production-head-v1");
+
+    // NixOS/nixpkgs#101: open PR targeting master (registered via bare `#101`).
+    initial_github.insert_pull(MockPull::open(
+        DEFAULT_REPO,
+        101,
+        "helix: 25.01 -> 25.07",
+        "master",
+    ));
+    initial_github.set_compare(DEFAULT_REPO, "nixpkgs-unstable", "sha-nix-101", "diverged");
+    initial_github.set_compare(DEFAULT_REPO, "nixos-unstable", "sha-nix-101", "diverged");
+
+    // acme/webapp#201: open PR targeting `main` (tracks custom branches `["staging", "production"]`).
+    initial_github.insert_pull(MockPull::open(
+        ACME_REPO,
+        201,
+        "feat(auth): passkey login flow",
+        "main",
+    ));
+    initial_github.set_compare(ACME_REPO, "staging", "sha-acme-201", "diverged");
+    initial_github.set_compare(ACME_REPO, "production", "sha-acme-201", "diverged");
+
+    // acme/webapp#202: seeded via TOML `watch`, targeting `release-1.0` (not in `base_branches = ["main"]`).
+    initial_github.insert_pull(MockPull::open(
+        ACME_REPO,
+        202,
+        "fix(legacy): backport cookie flag",
+        "release-1.0",
+    ));
+
+    // tokio-rs/axum#301: unconfigured third repository (completes immediately upon `pr_merged` with 0 branch queries).
+    initial_github.insert_pull(MockPull::open(
+        AXUM_REPO,
+        301,
+        "router: speed up nested fallback matching",
+        "main",
+    ));
+
+    let toml_config = r#"
+default_repo = "NixOS/nixpkgs"
+watch = ["acme/webapp#202"]
+
+[repos."NixOS/nixpkgs"]
+events = ["branch:nixos-unstable", "pr_closed", "issue_closed"]
+
+[repos."acme/webapp"]
+branches = ["staging", "production"]
+base_branches = ["main"]
+events = ["branch:production"]
+"#;
+
+    let harness = E2eHarness::start_with_toml(initial_github, 0, toml_config).await;
+
+    // Verify client API URL resolution from the real TOML config file.
+    let resolved_api_url =
+        resolve_client_api_url_with_env(None, Some(harness.config_path()), |_| None)
+            .expect("resolve client API URL from TOML config");
+    assert_eq!(resolved_api_url, harness.daemon_url);
+
+    // -------------------------------------------------------------------------
+    // 1. Verify GET /api/v1/config returns public rules without leaking secrets
+    // -------------------------------------------------------------------------
+    let raw_cfg_json: Value = reqwest::get(format!("{}/api/v1/config", harness.daemon_url))
+        .await
+        .expect("call GET /api/v1/config")
+        .json()
+        .await
+        .expect("decode raw config JSON");
+    assert!(raw_cfg_json.get("discord_webhook_url").is_none());
+    assert!(raw_cfg_json.get("discord_webhook_url_file").is_none());
+    assert!(raw_cfg_json.get("github_token").is_none());
+    assert!(raw_cfg_json.get("github_token_file").is_none());
+    assert!(raw_cfg_json.get("db_path").is_none());
+
+    let public_cfg: PublicConfigResponse =
+        serde_json::from_value(raw_cfg_json).expect("decode PublicConfigResponse");
+    assert_eq!(public_cfg.default_repo, "NixOS/nixpkgs");
+    assert_eq!(
+        public_cfg.default_rule.branches,
+        vec!["nixpkgs-unstable", "nixos-unstable"]
+    );
+    assert_eq!(
+        public_cfg.default_rule.base_branches,
+        vec!["master", "staging", "staging-next"]
+    );
+    assert_eq!(
+        public_cfg.default_rule.events,
+        vec!["branch:nixos-unstable", "pr_closed", "issue_closed"]
+    );
+
+    let acme_rule = public_cfg
+        .repos
+        .get(ACME_REPO)
+        .expect("expected acme/webapp in public_cfg.repos");
+    assert_eq!(acme_rule.branches, vec!["staging", "production"]);
+    assert_eq!(acme_rule.base_branches, vec!["main"]);
+    assert_eq!(acme_rule.events, vec!["branch:production"]);
+    assert!(!public_cfg.repos.contains_key(AXUM_REPO));
+
+    // -------------------------------------------------------------------------
+    // 2. Seed TOML `watch` + CLI Add (`#101`, `acme/webapp#201`, and axum URL)
+    // -------------------------------------------------------------------------
+    let seeded =
+        api::seed_configured_items(harness.poller.as_ref(), &harness.poller.config().watch).await;
+    assert_eq!(seeded, 1);
+
+    let add_nix_out = harness
+        .run_cli(Commands::Add {
+            input: "#101".into(),
+        })
+        .await;
+    assert!(
+        add_nix_out.contains("Watching NixOS/nixpkgs#101 (pr): helix: 25.01 -> 25.07"),
+        "unexpected #101 add output:\n{add_nix_out}"
+    );
+    assert!(
+        add_nix_out.contains("Target branches: nixpkgs-unstable, nixos-unstable"),
+        "expected nixpkgs target branches:\n{add_nix_out}"
+    );
+
+    let add_acme_out = harness
+        .run_cli(Commands::Add {
+            input: "acme/webapp#201".into(),
+        })
+        .await;
+    assert!(
+        add_acme_out.contains("Watching acme/webapp#201 (pr): feat(auth): passkey login flow"),
+        "unexpected acme/webapp#201 add output:\n{add_acme_out}"
+    );
+    assert!(
+        add_acme_out.contains("Target branches: staging, production"),
+        "expected custom target branches staging, production:\n{add_acme_out}"
+    );
+
+    let add_axum_out = harness
+        .run_cli(Commands::Add {
+            input: "https://github.com/tokio-rs/axum/pull/301".into(),
+        })
+        .await;
+    assert!(
+        add_axum_out
+            .contains("Watching tokio-rs/axum#301 (pr): router: speed up nested fallback matching"),
+        "unexpected tokio-rs/axum#301 add output:\n{add_axum_out}"
+    );
+    assert!(
+        !add_axum_out.contains("Target branches:"),
+        "unconfigured repo PR must not report target branches:\n{add_axum_out}"
+    );
+
+    // CLI List with `--repo acme/webapp` filtering.
+    let acme_list = harness
+        .run_cli(Commands::List {
+            status: ItemStatusFilter::Active,
+            repo: Some(ACME_REPO.into()),
+        })
+        .await;
+    assert!(
+        acme_list.contains("acme/webapp#201") && acme_list.contains("acme/webapp#202"),
+        "expected both acme/webapp items in filtered list:\n{acme_list}"
+    );
+    assert!(
+        !acme_list.contains("NixOS/nixpkgs#101") && !acme_list.contains("tokio-rs/axum#301"),
+        "--repo acme/webapp filter must exclude other repositories:\n{acme_list}"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. Phase A Poll: muted milestones (`skipped_disabled`) + unconfigured repo immediate completion
+    // -------------------------------------------------------------------------
+    {
+        let mut gh = harness.github_state.lock().unwrap();
+        // Merge acme/webapp#201 into `main` and land in `staging` (both muted when `events = ["branch:production"]`).
+        gh.merge_pull(ACME_REPO, 201, "sha-acme-201");
+        gh.advance_branch(ACME_REPO, "staging", "acme-staging-head-v2");
+        gh.set_compare(ACME_REPO, "staging", "sha-acme-201", "behind");
+
+        // Merge NixOS/nixpkgs#101 into `master` and land in `nixpkgs-unstable` (both muted when `events = ["branch:nixos-unstable", ...]`).
+        gh.merge_pull(DEFAULT_REPO, 101, "sha-nix-101");
+        gh.advance_branch(DEFAULT_REPO, "nixpkgs-unstable", "head-nixpkgs-unstable-v2");
+        gh.set_compare(DEFAULT_REPO, "nixpkgs-unstable", "sha-nix-101", "behind");
+
+        // Merge unconfigured tokio-rs/axum#301: should fire `pr_merged`, complete immediately, and never query branches.
+        gh.merge_pull(AXUM_REPO, 301, "sha-axum-301");
+    }
+
+    let phase_a_cli = harness.run_cli(Commands::Poll).await;
+    assert_eq!(
+        phase_a_cli,
+        "Poll complete: checked 4 item(s), recorded 5 milestone(s), sent 1 notification(s), retried 0 notification(s).\n"
+    );
+
+    // Verify 0 webhooks were sent for acme/webapp#201 or NixOS/nixpkgs#101; only tokio-rs/axum#301 fired!
+    assert_eq!(harness.discord_request_count(), 1);
+    let phase_a_embeds = harness.delivered_embeds();
+    assert_eq!(phase_a_embeds.len(), 1);
+    let axum_embed = &phase_a_embeds[0];
+    assert_eq!(
+        axum_embed.title,
+        "tokio-rs/axum#301: router: speed up nested fallback matching"
+    );
+    assert_eq!(axum_embed.repository, AXUM_REPO);
+    assert_eq!(axum_embed.kind, "PR");
+    assert_eq!(axum_embed.milestone, "pr_merged");
+    assert_eq!(axum_embed.tracker, None);
+    assert!(
+        !axum_embed.raw_json.contains("nixpk.gs"),
+        "external repository embed must not contain nixpk.gs: {}",
+        axum_embed.raw_json
+    );
+
+    // Verify unconfigured tokio-rs/axum completed immediately without querying downstream branches.
+    {
+        let gh = harness.github_state.lock().unwrap();
+        assert_eq!(
+            gh.branch_api_calls_for_repo(AXUM_REPO),
+            0,
+            "unconfigured repo tokio-rs/axum must not query git/ref/heads or compare endpoints"
+        );
+        assert!(gh.branch_api_calls_for_repo(ACME_REPO) > 0);
+        assert!(gh.branch_api_calls_for_repo(DEFAULT_REPO) > 0);
+    }
+    assert_eq!(
+        harness
+            .poller
+            .database()
+            .get_item(AXUM_REPO, 301)
+            .unwrap()
+            .unwrap()
+            .tracking_status,
+        TrackingStatus::Completed
+    );
+
+    // Verify muted milestones for acme/webapp#201 and NixOS/nixpkgs#101 were recorded as `skipped_disabled`.
+    let acme_milestones_phase_a = harness
+        .poller
+        .database()
+        .get_item_milestones(ACME_REPO, 201)
+        .unwrap();
+    assert_eq!(acme_milestones_phase_a.len(), 2);
+    assert_eq!(acme_milestones_phase_a[0].milestone, Milestone::PrMerged);
+    assert_eq!(
+        acme_milestones_phase_a[0].delivery_status,
+        DeliveryStatus::SkippedDisabled
+    );
+    assert_eq!(
+        acme_milestones_phase_a[1].milestone,
+        Milestone::branch("staging")
+    );
+    assert_eq!(
+        acme_milestones_phase_a[1].delivery_status,
+        DeliveryStatus::SkippedDisabled
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. Phase B Poll: landing in `production` and `nixos-unstable` dispatches embeds
+    // -------------------------------------------------------------------------
+    {
+        let mut gh = harness.github_state.lock().unwrap();
+        gh.advance_branch(ACME_REPO, "production", "acme-production-head-v2");
+        gh.set_compare(ACME_REPO, "production", "sha-acme-201", "behind");
+
+        gh.advance_branch(DEFAULT_REPO, "nixos-unstable", "head-nixos-unstable-v2");
+        gh.set_compare(DEFAULT_REPO, "nixos-unstable", "sha-nix-101", "identical");
+
+        // Also merge `acme/webapp#202` targeting `release-1.0` (non-tracked base branch; `pr_merged` is muted).
+        gh.merge_pull(ACME_REPO, 202, "sha-acme-202");
+    }
+
+    let phase_b_cli = harness.run_cli(Commands::Poll).await;
+    assert_eq!(
+        phase_b_cli,
+        "Poll complete: checked 3 item(s), recorded 3 milestone(s), sent 2 notification(s), retried 0 notification(s).\n"
+    );
+    assert_eq!(harness.discord_request_count(), 3);
+
+    let all_embeds = harness.delivered_embeds();
+    assert_eq!(all_embeds.len(), 3);
+
+    let acme_embed = all_embeds
+        .iter()
+        .find(|e| e.url == "https://github.com/acme/webapp/pull/201")
+        .expect("expected Discord embed when acme/webapp#201 landed in production");
+    assert_eq!(
+        acme_embed.title,
+        "acme/webapp#201: feat(auth): passkey login flow"
+    );
+    assert_eq!(acme_embed.repository, ACME_REPO);
+    assert_eq!(acme_embed.kind, "PR");
+    assert_eq!(acme_embed.milestone, "branch:production");
+    assert_eq!(acme_embed.color, 0x0D9488);
+    assert_eq!(acme_embed.tracker, None);
+    assert!(
+        !acme_embed.raw_json.contains("nixpk.gs"),
+        "acme/webapp embed must not contain nixpk.gs: {}",
+        acme_embed.raw_json
+    );
+    assert!(
+        acme_embed.description.contains("Landed in production")
+            && acme_embed.description.contains("acme/webapp#201"),
+        "unexpected acme/webapp#201 description: {}",
+        acme_embed.description
+    );
+
+    let nix_embed = all_embeds
+        .iter()
+        .find(|e| e.url == "https://github.com/NixOS/nixpkgs/pull/101")
+        .expect("expected Discord embed when NixOS/nixpkgs#101 landed in nixos-unstable");
+    assert_eq!(nix_embed.title, "NixOS/nixpkgs#101: helix: 25.01 -> 25.07");
+    assert_eq!(nix_embed.repository, DEFAULT_REPO);
+    assert_eq!(nix_embed.milestone, "branch:nixos-unstable");
+    assert_eq!(
+        nix_embed.tracker.as_deref(),
+        Some("[nixpk.gs PR tracker](https://nixpk.gs/pr-tracker.html?pr=101)")
+    );
+    assert!(nix_embed.raw_json.contains("nixpk.gs"));
+
+    // Verify Events table contains both `skipped_disabled` and `delivered` rows across repos.
+    let events_out = harness.run_cli(Commands::Events { limit: 20 }).await;
+    let has_event_row = |item_tag: &str, milestone: &str, delivery: &str| {
+        events_out.lines().any(|line| {
+            line.contains(item_tag) && line.contains(milestone) && line.contains(delivery)
+        })
+    };
+    assert!(
+        has_event_row("acme/webapp#201", "pr_merged", "skipped_disabled")
+            && has_event_row("acme/webapp#201", "branch:staging", "skipped_disabled")
+            && has_event_row("acme/webapp#201", "branch:production", "delivered"),
+        "expected skipped_disabled + delivered lifecycle for acme/webapp#201:\n{events_out}"
+    );
+    assert!(
+        has_event_row("NixOS/nixpkgs#101", "pr_merged", "skipped_disabled")
+            && has_event_row(
+                "NixOS/nixpkgs#101",
+                "branch:nixpkgs-unstable",
+                "skipped_disabled"
+            )
+            && has_event_row("NixOS/nixpkgs#101", "branch:nixos-unstable", "delivered"),
+        "expected skipped_disabled + delivered lifecycle for NixOS/nixpkgs#101:\n{events_out}"
+    );
+    assert!(
+        has_event_row("tokio-rs/axum#301", "pr_merged", "delivered"),
+        "expected delivered pr_merged for tokio-rs/axum#301:\n{events_out}"
+    );
+
+    // Verify completed list filtered by `--repo acme/webapp`.
+    let acme_completed = harness
+        .run_cli(Commands::List {
+            status: ItemStatusFilter::Completed,
+            repo: Some(ACME_REPO.into()),
+        })
+        .await;
+    assert!(
+        acme_completed.contains("acme/webapp#201")
+            && acme_completed.contains("pr_merged,branch:staging,branch:production"),
+        "expected completed acme/webapp#201 with all 3 milestones:\n{acme_completed}"
+    );
+
+    // -------------------------------------------------------------------------
+    // 5. CLI Remove: both bare number (`101`) and `owner/repo#number` (`acme/webapp#201`)
+    // -------------------------------------------------------------------------
+    let rm_bare = harness
+        .run_cli(Commands::Remove {
+            target: "101".into(),
+        })
+        .await;
+    assert_eq!(rm_bare, "Removed item #101.\n");
+
+    let rm_acme = harness
+        .run_cli(Commands::Remove {
+            target: "acme/webapp#201".into(),
+        })
+        .await;
+    assert_eq!(rm_acme, "Removed item acme/webapp#201.\n");
+
+    let rm_acme_202 = harness
+        .run_cli(Commands::Remove {
+            target: "acme/webapp#202".into(),
+        })
+        .await;
+    assert_eq!(rm_acme_202, "Removed item acme/webapp#202.\n");
+
+    let acme_after_remove = harness
+        .run_cli(Commands::List {
+            status: ItemStatusFilter::All,
+            repo: Some(ACME_REPO.into()),
+        })
+        .await;
+    assert_eq!(acme_after_remove, "No watched items.\n");
+}
+
+#[tokio::test]
 async fn e2e_discord_429_retry_after_recovers_via_outbox_and_conditional_etags() {
     let mut initial_github = MockGitHubState::new(TEST_GITHUB_TOKEN);
-    initial_github.insert_pull(MockPull::open(201, "jq: 1.7 -> 1.7.1", "release-26.05"));
-    initial_github.insert_pull(MockPull::open(202, "experimental: wip", "master"));
+    initial_github.insert_pull(MockPull::open(
+        DEFAULT_REPO,
+        201,
+        "jq: 1.7 -> 1.7.1",
+        "release-26.05",
+    ));
+    initial_github.insert_pull(MockPull::open(
+        DEFAULT_REPO,
+        202,
+        "experimental: wip",
+        "master",
+    ));
 
     // Configure Mock Discord Webhook server to fail the first delivery with HTTP 429 + Retry-After: 1.
     let harness = E2eHarness::start(initial_github, 1).await;
@@ -945,7 +1556,7 @@ async fn e2e_discord_429_retry_after_recovers_via_outbox_and_conditional_etags()
         .github_state
         .lock()
         .unwrap()
-        .merge_pull(201, "sha201");
+        .merge_pull(DEFAULT_REPO, 201, "sha201");
 
     let rate_limited_report = harness
         .poller
@@ -960,9 +1571,9 @@ async fn e2e_discord_429_retry_after_recovers_via_outbox_and_conditional_etags()
     // Event remains pending in the SQLite outbox while waiting on Retry-After: 1.
     let pending_events = harness.run_cli(Commands::Events { limit: 10 }).await;
     assert!(
-        pending_events
-            .lines()
-            .any(|l| l.contains("#201") && l.contains("pr_merged") && l.contains("pending")),
+        pending_events.lines().any(|l| {
+            l.contains("NixOS/nixpkgs#201") && l.contains("pr_merged") && l.contains("pending")
+        }),
         "expected pending outbox event after HTTP 429:\n{pending_events}"
     );
 
@@ -983,7 +1594,7 @@ async fn e2e_discord_429_retry_after_recovers_via_outbox_and_conditional_etags()
         .github_state
         .lock()
         .unwrap()
-        .close_pull_unmerged(202);
+        .close_pull_unmerged(DEFAULT_REPO, 202);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let bg_poller = Arc::clone(&harness.poller);
@@ -1030,33 +1641,36 @@ async fn e2e_discord_429_retry_after_recovers_via_outbox_and_conditional_etags()
     let active_end = harness
         .run_cli(Commands::List {
             status: ItemStatusFilter::Active,
+            repo: None,
         })
         .await;
     assert_eq!(active_end, "No watched items.\n");
 
     let delivered_events = harness.run_cli(Commands::Events { limit: 10 }).await;
     assert!(
-        delivered_events
-            .lines()
-            .any(|l| l.contains("#201") && l.contains("pr_merged") && l.contains("delivered")),
-        "expected #201 delivered after retry:\n{delivered_events}"
+        delivered_events.lines().any(|l| {
+            l.contains("NixOS/nixpkgs#201") && l.contains("pr_merged") && l.contains("delivered")
+        }),
+        "expected NixOS/nixpkgs#201 delivered after retry:\n{delivered_events}"
     );
     assert!(
-        delivered_events
-            .lines()
-            .any(|l| l.contains("#202") && l.contains("pr_closed") && l.contains("delivered")),
-        "expected #202 pr_closed delivered:\n{delivered_events}"
+        delivered_events.lines().any(|l| {
+            l.contains("NixOS/nixpkgs#202") && l.contains("pr_closed") && l.contains("delivered")
+        }),
+        "expected NixOS/nixpkgs#202 pr_closed delivered:\n{delivered_events}"
     );
 }
 
 #[tokio::test]
-async fn e2e_manual_poll_endpoint_and_cli_subcommand_triggers_cycle_and_outbox_flush() {
+async fn e2e_manual_poll_endpoint_web_assets_and_cli_subcommand_triggers_cycle_and_outbox_flush() {
     let mut initial_github = MockGitHubState::new(TEST_GITHUB_TOKEN);
     initial_github.insert_issue(MockIssue::open(
+        DEFAULT_REPO,
         301,
         "nixos/openssh: race on socket activation",
     ));
     initial_github.insert_pull(MockPull::open(
+        DEFAULT_REPO,
         302,
         "curl: backport CVE fix",
         "release-26.05",
@@ -1092,8 +1706,8 @@ async fn e2e_manual_poll_endpoint_and_cli_subcommand_triggers_cycle_and_outbox_f
     // the other succeeds immediately (sent).
     {
         let mut gh = harness.github_state.lock().unwrap();
-        gh.close_issue(301);
-        gh.merge_pull(302, "sha302");
+        gh.close_issue(DEFAULT_REPO, 301);
+        gh.merge_pull(DEFAULT_REPO, 302, "sha302");
     }
 
     let http_client = reqwest::Client::new();
@@ -1179,15 +1793,15 @@ async fn e2e_manual_poll_endpoint_and_cli_subcommand_triggers_cycle_and_outbox_f
 
     let events_out = harness.run_cli(Commands::Events { limit: 10 }).await;
     assert!(
-        events_out
-            .lines()
-            .any(|l| l.contains("#301") && l.contains("issue_closed") && l.contains("delivered")),
-        "expected delivered #301 row:\n{events_out}"
+        events_out.lines().any(|l| {
+            l.contains("NixOS/nixpkgs#301") && l.contains("issue_closed") && l.contains("delivered")
+        }),
+        "expected delivered NixOS/nixpkgs#301 row:\n{events_out}"
     );
     assert!(
-        events_out
-            .lines()
-            .any(|l| l.contains("#302") && l.contains("pr_merged") && l.contains("delivered")),
-        "expected delivered #302 row:\n{events_out}"
+        events_out.lines().any(|l| {
+            l.contains("NixOS/nixpkgs#302") && l.contains("pr_merged") && l.contains("delivered")
+        }),
+        "expected delivered NixOS/nixpkgs#302 row:\n{events_out}"
     );
 }
