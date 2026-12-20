@@ -1,0 +1,220 @@
+{
+  description = "Self-hosted Nixpkgs PR and issue milestone notifier";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  };
+
+  outputs = { self, nixpkgs }:
+    let
+      supportedSystems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "x86_64-darwin"
+        "aarch64-darwin"
+      ];
+      linuxSystems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+      forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
+
+      mkPackage = pkgs:
+        let
+          cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+        in
+        pkgs.rustPlatform.buildRustPackage {
+          pname = cargoToml.package.name;
+          version = cargoToml.package.version;
+
+          src = pkgs.lib.cleanSourceWith {
+            src = ./.;
+            filter = path: type:
+              let
+                relPath = pkgs.lib.removePrefix (toString ./. + "/") (toString path);
+              in
+              relPath == "Cargo.toml"
+              || relPath == "Cargo.lock"
+              || relPath == "src"
+              || pkgs.lib.hasPrefix "src/" relPath
+              || relPath == "tests"
+              || pkgs.lib.hasPrefix "tests/" relPath;
+          };
+
+          cargoLock.lockFile = ./Cargo.lock;
+
+          nativeBuildInputs = [
+            pkgs.pkg-config
+          ];
+
+          buildInputs = [
+            pkgs.sqlite
+          ];
+
+          meta = {
+            description = cargoToml.package.description;
+            license = pkgs.lib.licenses.mit;
+            mainProgram = "nixpkgs-notifier";
+          };
+        };
+
+      nixosModule = import ./nix/nixos-module.nix { inherit self; };
+      hmModule = import ./nix/hm-module.nix { inherit self; };
+    in
+    {
+      packages = forAllSystems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          pkg = mkPackage pkgs;
+        in
+        {
+          default = pkg;
+          nixpkgs-notifier = pkg;
+        }
+      );
+
+      devShells = forAllSystems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        {
+          default = pkgs.mkShell {
+            packages = with pkgs; [
+              rustc
+              cargo
+              clippy
+              rustfmt
+              pkg-config
+              sqlite
+            ];
+          };
+        }
+      );
+
+      nixosModules = {
+        default = nixosModule;
+        nixpkgs-notifier = nixosModule;
+      };
+
+      homeManagerModules = {
+        default = hmModule;
+        nixpkgs-notifier = hmModule;
+      };
+
+      checks = forAllSystems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          lib = pkgs.lib;
+          pkg = self.packages.${system}.default;
+
+          hmStubModule = { lib, ... }: {
+            options = {
+              assertions = lib.mkOption {
+                type = lib.types.listOf lib.types.unspecified;
+                default = [ ];
+              };
+              xdg.stateHome = lib.mkOption {
+                type = lib.types.str;
+                default = "/home/alice/.local/state";
+              };
+              home.packages = lib.mkOption {
+                type = lib.types.listOf lib.types.package;
+                default = [ ];
+              };
+              home.sessionVariables = lib.mkOption {
+                type = lib.types.attrsOf lib.types.str;
+                default = { };
+              };
+              systemd.user.services = lib.mkOption {
+                type = lib.types.attrsOf lib.types.anything;
+                default = { };
+              };
+            };
+          };
+
+          hmEval = lib.evalModules {
+            modules = [
+              hmStubModule
+              hmModule
+              {
+                _module.args = { inherit pkgs; };
+                services.nixpkgs-notifier = {
+                  enable = true;
+                  listenAddress = "127.0.0.1:9123";
+                  pollInterval = 180;
+                  discordWebhookUrlFile = "/run/user/1000/secrets/discord-webhook";
+                  githubTokenFile = "/run/user/1000/secrets/github-token";
+                  watch = [ 351234 "#351235" ];
+                };
+              }
+            ];
+          };
+
+          hmAssertionsOk = lib.all (a: a.assertion) hmEval.config.assertions;
+          hmUnitExists = hmEval.config.systemd.user.services ? nixpkgs-notifier;
+          hmEnvOk = hmEval.config.home.sessionVariables.NIXPKGS_NOTIFIER_API_URL == "http://127.0.0.1:9123";
+
+          hmStoreRejectEval = lib.evalModules {
+            modules = [
+              hmStubModule
+              hmModule
+              {
+                _module.args = { inherit pkgs; };
+                services.nixpkgs-notifier = {
+                  enable = true;
+                  discordWebhookUrlFile = "${builtins.storeDir}/fake-secret";
+                };
+              }
+            ];
+          };
+          hmRejectsStoreSecret = !(lib.all (a: a.assertion) hmStoreRejectEval.config.assertions);
+
+          hmCheck =
+            assert hmAssertionsOk;
+            assert hmUnitExists;
+            assert hmEnvOk;
+            assert hmRejectsStoreSecret;
+            pkgs.runCommand "hm-module-eval-check" { } ''
+              echo "${hmEval.config.systemd.user.services.nixpkgs-notifier.Service.ExecStart}" > "$out"
+            '';
+
+          linuxChecks = lib.optionalAttrs (builtins.elem system linuxSystems) (
+            let
+              nixosEval = nixpkgs.lib.nixosSystem {
+                inherit system;
+                modules = [
+                  nixosModule
+                  {
+                    boot.isContainer = true;
+                    system.stateVersion = "25.05";
+                    services.nixpkgs-notifier = {
+                      enable = true;
+                      listenAddress = "127.0.0.1:9123";
+                      pollInterval = 180;
+                      discordWebhookUrlFile = "/run/secrets/discord-webhook";
+                      githubTokenFile = "/run/secrets/github-token";
+                      watch = [ 351234 "https://github.com/NixOS/nixpkgs/pull/351236" ];
+                    };
+                  }
+                ];
+              };
+              svc = nixosEval.config.systemd.services.nixpkgs-notifier;
+            in
+            {
+              nixos-module-eval =
+                assert svc.serviceConfig.DynamicUser == true;
+                assert svc.serviceConfig.StateDirectory == "nixpkgs-notifier";
+                assert nixosEval.config.environment.variables.NIXPKGS_NOTIFIER_API_URL == "http://127.0.0.1:9123";
+                pkgs.runCommand "nixos-module-eval-check" { } ''
+                  echo "${svc.script}" > "$out"
+                '';
+            }
+          );
+        in
+        {
+          package = pkg;
+          hm-module-eval = hmCheck;
+        } // linuxChecks
+      );
+    };
+}

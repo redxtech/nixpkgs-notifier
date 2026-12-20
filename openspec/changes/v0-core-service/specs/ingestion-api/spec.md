@@ -1,0 +1,58 @@
+# Spec Delta
+
+## Purpose
+
+Exposes a local HTTP JSON API and matching CLI subcommands so users and future web interfaces can register, inspect, and remove watched `NixOS/nixpkgs` items and view recorded milestone events.
+
+## ADDED Requirements
+
+### Requirement: Register watched items through HTTP API
+The daemon SHALL expose `POST /api/v1/items` accepting a JSON payload with an item identifier (number, `#number`, or GitHub URL), validate and baseline the item against GitHub, persist it, and return its current metadata and milestone states as JSON.
+
+#### Scenario: Add a new watched item
+- **WHEN** a client sends `POST /api/v1/items` with `{"input": "https://github.com/NixOS/nixpkgs/pull/351234"}`
+- **THEN** the daemon returns HTTP 201 with the resolved item number, kind, title, tracking status, and reached baseline milestones
+
+#### Scenario: Add an item that is already watched
+- **WHEN** a client sends `POST /api/v1/items` for an item number that is already stored as active
+- **THEN** the daemon returns HTTP 200 with the existing item state without creating a duplicate record or duplicate baseline events
+
+### Requirement: List and filter watched items through HTTP API
+The daemon SHALL expose `GET /api/v1/items` returning watched items as JSON, supporting filtering by status (`active`, `completed`, or `all`).
+
+#### Scenario: List active watched items by default
+- **WHEN** a client sends `GET /api/v1/items` without query parameters or with `?status=active`
+- **THEN** the daemon returns HTTP 200 with all currently active watched items and their reached milestones
+
+#### Scenario: List completed watched items
+- **WHEN** a client sends `GET /api/v1/items?status=completed`
+- **THEN** the daemon returns HTTP 200 with items that have reached a terminal state
+
+### Requirement: Remove watched items through HTTP API
+The daemon SHALL expose `DELETE /api/v1/items/{number}` to stop watching an item and remove or archive it from active polling.
+
+#### Scenario: Delete an existing watched item
+- **WHEN** a client sends `DELETE /api/v1/items/351234` for a stored item
+- **THEN** the daemon removes item `351234` from active monitoring and returns HTTP 204
+
+#### Scenario: Delete an unknown item
+- **WHEN** a client sends `DELETE /api/v1/items/99999999` for an item that is not stored
+- **THEN** the daemon returns HTTP 404 with a JSON error message
+
+### Requirement: Query milestone event log through HTTP API
+The daemon SHALL expose `GET /api/v1/events` returning recorded milestone transitions and their notification delivery states in reverse chronological order, with an optional limit query parameter.
+
+#### Scenario: Fetch recent milestone events
+- **WHEN** a client sends `GET /api/v1/events?limit=20`
+- **THEN** the daemon returns HTTP 200 with up to 20 milestone events ordered newest first, including item number, milestone kind, timestamp, and delivery state
+
+### Requirement: Provide CLI subcommands backed by the HTTP API
+The binary SHALL provide `serve` to run the daemon and `add`, `list`, `remove`, and `events` subcommands that talk to the configured daemon HTTP address.
+
+#### Scenario: Add and list items from the CLI
+- **WHEN** a user runs `nixpkgs-notifier add 351234` followed by `nixpkgs-notifier list`
+- **THEN** `add` prints the resolved item title and current milestone summary, and `list` displays item `351234` in the active table
+
+#### Scenario: CLI reports unreachable daemon clearly
+- **WHEN** a user runs `nixpkgs-notifier list` while the daemon is not listening on the configured HTTP address
+- **THEN** the CLI exits with a non-zero status code and prints an error stating the target daemon URL that refused connection
