@@ -132,27 +132,21 @@ client commands resolve the daemon URL in this order:
 
 ### `serve` options
 
-daemon and storage flags:
-
-- `--listen <ADDR>`: bind address for the HTTP server (default: `127.0.0.1:8787`)
-- `--db-path <PATH>`: database file path for sqlite state (default: `state.db`)
-- `--poll-interval-secs <SECS>`: seconds between github poll cycles, greater than `0` (default: `300`)
-
-secret flags:
-
-- `--discord-webhook-url <URL>`: webhook URL string for discord alerts (conflicts with `--discord-webhook-url-file`)
-- `--discord-webhook-url-file <PATH>`: file containing the discord webhook URL
-- `--github-token <TOKEN>`: personal access token string for github (conflicts with `--github-token-file`)
-- `--github-token-file <PATH>`: file containing a github personal access token
-
-repository and event flags:
-
-- `--default-repo <OWNER/REPO>`: default repository for bare numbers (default: `NixOS/nixpkgs`)
-- `--branches <LIST>`: comma-separated downstream branches to track for `default_repo`
-- `--no-branches`: disable downstream branch tracking for `default_repo` (conflicts with `--branches`)
-- `--base-branches <LIST>`: comma-separated base branches that trigger downstream tracking in `default_repo`
-- `--events <LIST>`: comma-separated notification event tokens (default: `pr_merged,pr_branch,pr_closed,issue_closed`)
-- `--watch <ITEM>`: item to seed on startup (repeatable flag)
+| flag | environment variable | default | description |
+| --- | --- | --- | --- |
+| `--listen <ADDR>` | `NIXPKGS_NOTIFIER_LISTEN` | `127.0.0.1:8787` | bind address for the HTTP server |
+| `--db-path <PATH>` | `NIXPKGS_NOTIFIER_DB_PATH` | `state.db` | database file path for sqlite state |
+| `--poll-interval-secs <SECS>` | `NIXPKGS_NOTIFIER_POLL_INTERVAL_SECS` | `300` | seconds between github poll cycles, greater than `0` |
+| `--discord-webhook-url <URL>` | `NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL` | none | discord webhook URL string (conflicts with `--discord-webhook-url-file`) |
+| `--discord-webhook-url-file <PATH>` | `NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL_FILE` | none | file containing the discord webhook URL |
+| `--github-token <TOKEN>` | `NIXPKGS_NOTIFIER_GITHUB_TOKEN` | none | github personal access token string (conflicts with `--github-token-file`) |
+| `--github-token-file <PATH>` | `NIXPKGS_NOTIFIER_GITHUB_TOKEN_FILE` | none | file containing a github personal access token |
+| `--default-repo <OWNER/REPO>` | `NIXPKGS_NOTIFIER_DEFAULT_REPO` | `NixOS/nixpkgs` | default repository for bare item numbers |
+| `--branches <LIST>` | `NIXPKGS_NOTIFIER_BRANCHES` | repo default | comma-separated downstream branches for `default_repo` (set `""` or `"none"` in env to clear) |
+| `--no-branches` | `NIXPKGS_NOTIFIER_BRANCHES=none` | `false` | disable downstream branch tracking for `default_repo` (conflicts with `--branches`) |
+| `--base-branches <LIST>` | `NIXPKGS_NOTIFIER_BASE_BRANCHES` | repo default | comma-separated base branches that trigger downstream tracking in `default_repo` |
+| `--events <LIST>` | `NIXPKGS_NOTIFIER_EVENTS` | `pr_merged,pr_branch,pr_closed,issue_closed` | comma-separated notification event tokens |
+| `--watch <ITEM>` | `NIXPKGS_NOTIFIER_WATCH` | `[]` | item to seed on startup (repeatable flag, or comma-separated env list) |
 
 ## configuration
 
@@ -217,45 +211,27 @@ top-level TOML keys:
 
 valid values for `events`, `--events`, and `NIXPKGS_NOTIFIER_EVENTS`:
 
-- `pr_merged`: notify when a pull request merges
-- `pr_branch` or `branch:*`: notify when a merge commit lands in any tracked target branch
-- `branch:<name>`: notify when a merge commit lands in `<name>` (legacy aliases: `pr_nixpkgs_unstable`, `pr_nixos_unstable`)
-- `pr_closed`: notify when a pull request closes without a merge
-
-- `issue_closed`: notify when an issue closes
-- `all`: enable `pr_merged`, `pr_branch`, `pr_closed`, and `issue_closed`
-- `none`: mute all discord notifications while recording milestones as `skipped_disabled`
+| token | matches |
+| --- | --- |
+| `pr_merged` | notify when a pull request merges |
+| `pr_branch` or `branch:*` | notify when a merge commit lands in any tracked target branch |
+| `branch:<name>` | notify when a merge commit lands in `<name>` (legacy aliases: `pr_nixpkgs_unstable`, `pr_nixos_unstable`) |
+| `pr_closed` | notify when a pull request closes without a merge |
+| `issue_closed` | notify when an issue closes |
+| `all` | enable `pr_merged`, `pr_branch`, `pr_closed`, and `issue_closed` |
+| `none` | mute all discord notifications while recording milestones as `skipped_disabled` |
 
 ### environment variables
 
-daemon and client variables:
+all `serve` flags support the `NIXPKGS_NOTIFIER_*` environment variables listed in the `serve` options table above. the binary also reads these global, upstream, and logging variables:
 
-- `NIXPKGS_NOTIFIER_CONFIG`: path to the TOML configuration file
-- `NIXPKGS_NOTIFIER_API_URL`: daemon base URL for CLI client commands
-- `NIXPKGS_NOTIFIER_LISTEN`: socket address for the HTTP server
-- `NIXPKGS_NOTIFIER_DB_PATH`: file path for the sqlite database
-- `NIXPKGS_NOTIFIER_POLL_INTERVAL_SECS`: positive integer poll interval in seconds
-
-secret variables:
-
-- `NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL`: webhook URL string for discord
-- `NIXPKGS_NOTIFIER_DISCORD_WEBHOOK_URL_FILE`: path to a file containing the discord webhook URL
-- `NIXPKGS_NOTIFIER_GITHUB_TOKEN`: personal access token string for github
-- `NIXPKGS_NOTIFIER_GITHUB_TOKEN_FILE`: path to a file containing the github token
-
-repository and runtime variables:
-
-- `NIXPKGS_NOTIFIER_DEFAULT_REPO`: default `owner/repo` slug
-- `NIXPKGS_NOTIFIER_BRANCHES`: comma-separated target branches for `default_repo` (set `""` or `"none"` to clear)
-- `NIXPKGS_NOTIFIER_BASE_BRANCHES`: comma-separated base branches for `default_repo`
-- `NIXPKGS_NOTIFIER_EVENTS`: comma-separated event filter tokens
-- `NIXPKGS_NOTIFIER_WATCH`: comma-separated items to register at startup
-
-upstream and logging variables:
-
-- `NIXPKGS_NOTIFIER_GITHUB_API_URL`: override the github REST API root URL (default: `https://api.github.com`)
-- `NIXPKGS_NOTIFIER_GITHUB_API_BASE`: fallback github REST API root URL when `NIXPKGS_NOTIFIER_GITHUB_API_URL` is unset
-- `RUST_LOG`: `tracing` log filter for `serve` (default: `info`)
+| variable | default | description |
+| --- | --- | --- |
+| `NIXPKGS_NOTIFIER_CONFIG` | none | path to the TOML configuration file (shared by `serve` and client commands) |
+| `NIXPKGS_NOTIFIER_API_URL` | `http://127.0.0.1:8787` | daemon base URL for CLI client subcommands |
+| `NIXPKGS_NOTIFIER_GITHUB_API_URL` | `https://api.github.com` | override the github REST API root URL |
+| `NIXPKGS_NOTIFIER_GITHUB_API_BASE` | none | fallback github REST API root URL when `NIXPKGS_NOTIFIER_GITHUB_API_URL` is unset |
+| `RUST_LOG` | `info` | `tracing` log filter for `nixpkgs-notifier serve` |
 
 ## web dashboard
 
@@ -279,15 +255,16 @@ the daemon serves a JSON API under `/api/v1` on the same listener as the web das
 
 ### endpoints
 
-- `GET /api/v1/health`: return `200 OK` with `{"status": "ok"}`
-- `GET /api/v1/config`: return `200 OK` with `default_repo`, `default_rule`, and configured `repos` (never exposes secrets)
-- `POST /api/v1/items`: accept `{"input": "<item>"}` and return `WatchedItemSummary` (`201 Created` when new, `200 OK` when existing)
-- `GET /api/v1/items`: return `WatchedItemSummary` list, supporting `status` (`active`, `completed`, `all`) and `repo` (`owner/repo`) query parameters
-
-- `DELETE /api/v1/items/{number}`: remove item `{number}` in `default_repo` (`204 No Content`, or `404 Not Found`)
-- `DELETE /api/v1/items/{owner}/{repo}/{number}`: remove item `{number}` in `{owner}/{repo}` (`204 No Content`, or `404 Not Found`)
-- `GET /api/v1/events`: return `EventLogEntry` objects newest first, supporting `limit` (default `50`, clamped to `1..500`)
-- `POST /api/v1/poll`: run a poll cycle and outbox flush, returning `PollCycleReport` (`items_checked`, `milestones_recorded`, `notifications_sent`, `notifications_retried`)
+| method | path | status | description |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/health` | `200` | return `{"status": "ok"}` |
+| `GET` | `/api/v1/config` | `200` | return `default_repo`, `default_rule`, and configured `repos` without secrets |
+| `POST` | `/api/v1/items` | `201`, `200` | accept `{"input": "<item>"}` and return `WatchedItemSummary` (`201` new, `200` existing) |
+| `GET` | `/api/v1/items` | `200` | list `WatchedItemSummary` items, supporting `status` (`active`, `completed`, `all`) and `repo` (`owner/repo`) |
+| `DELETE` | `/api/v1/items/{number}` | `204`, `404` | remove item `{number}` in `default_repo` |
+| `DELETE` | `/api/v1/items/{owner}/{repo}/{number}` | `204`, `404` | remove item `{number}` in `{owner}/{repo}` |
+| `GET` | `/api/v1/events` | `200` | list `EventLogEntry` objects newest first, supporting `limit` (default `50`, clamped to `1..500`) |
+| `POST` | `/api/v1/poll` | `200` | run a poll cycle and outbox flush and return `PollCycleReport` (`items_checked`, `milestones_recorded`, `notifications_sent`, `notifications_retried`) |
 
 ### API examples
 
@@ -363,23 +340,23 @@ the home manager module creates `systemd.user.services.nixpkgs-notifier` and sto
 
 ### module options (`services.nixpkgs-notifier`)
 
-- `enable`: enable the `nixpkgs-notifier` service (boolean, default: `false`)
-- `package`: package to install and run (default: flake `packages.${system}.default`)
-- `configFile`: optional path to an existing TOML file (`null` generates a TOML file from module options)
-- `listenAddress`: HTTP listener socket address (string, default: `"127.0.0.1:8787"`)
-- `pollInterval`: seconds between github poll cycles (positive integer, default: `300`)
-
-- `discordWebhookUrl`: inline discord webhook URL stored in `/nix/store` (`null` or string, default: `null`)
-- `discordWebhookUrlFile`: runtime secret file path outside `/nix/store` (`null` or string, default: `null`)
-- `githubToken`: inline github token stored in `/nix/store` (`null` or string, default: `null`)
-- `githubTokenFile`: runtime github token file path outside `/nix/store` (`null` or string, default: `null`)
-- `defaultRepo`: default `owner/repo` slug (string, default: `"NixOS/nixpkgs"`)
-
-- `branches`: target branches for `defaultRepo`, or repository defaults when `null` (`null` or list of strings, default: `null`)
-- `baseBranches`: base branches for `defaultRepo`, or repository defaults when `null` (`null` or list of strings, default: `null`)
-- `events`: milestone event tokens (list of strings, default: `["pr_merged", "pr_branch", "pr_closed", "issue_closed"]`)
-- `repos.<name>`: per-repository submodule with optional `branches`, `baseBranches`, and `events` overrides (default: `{}`)
-- `watch`: startup seed items accepting positive integers or strings (list, default: `[]`)
+| option | type | default | description |
+| --- | --- | --- | --- |
+| `enable` | `bool` | `false` | enable the `nixpkgs-notifier` service and install the CLI binary |
+| `package` | `package` | `packages.${system}.default` | package to install and run |
+| `configFile` | `null`, `path`, or `string` | `null` | existing TOML file path (`null` generates a TOML file from module options) |
+| `listenAddress` | `string` | `"127.0.0.1:8787"` | HTTP listener socket address |
+| `pollInterval` | `positive int` | `300` | seconds between github poll cycles |
+| `discordWebhookUrl` | `null` or `string` | `null` | inline discord webhook URL stored in `/nix/store` |
+| `discordWebhookUrlFile` | `null` or `string` | `null` | runtime secret file path outside `/nix/store` |
+| `githubToken` | `null` or `string` | `null` | inline github token stored in `/nix/store` |
+| `githubTokenFile` | `null` or `string` | `null` | runtime github token file path outside `/nix/store` |
+| `defaultRepo` | `string` | `"NixOS/nixpkgs"` | default `owner/repo` slug for bare item numbers |
+| `branches` | `null` or `list of string` | `null` | target branches for `defaultRepo` (`null` applies repository defaults) |
+| `baseBranches` | `null` or `list of string` | `null` | base branches for `defaultRepo` (`null` applies repository defaults) |
+| `events` | `list of string` | `["pr_merged" "pr_branch" "pr_closed" "issue_closed"]` | milestone event filter tokens |
+| `repos.<name>` | `attrs of submodule` | `{}` | per-repository submodule with optional `branches`, `baseBranches`, and `events` overrides |
+| `watch` | `list of (positive int or string)` | `[]` | startup seed items accepting positive integers or strings |
 
 module evaluation assertions enforce secret and repository rules:
 
