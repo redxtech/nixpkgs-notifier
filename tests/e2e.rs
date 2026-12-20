@@ -13,6 +13,7 @@ use nixpkgs_notifier::api;
 use nixpkgs_notifier::cli::{self, Commands};
 use nixpkgs_notifier::config::{
     AppConfig, CliServeOverrides, FileConfig, resolve_client_api_url_with_env,
+    resolve_client_connection_with_env,
 };
 use nixpkgs_notifier::db::Database;
 use nixpkgs_notifier::domain::{
@@ -729,11 +730,14 @@ impl E2eHarness {
         let discord_notifier = DiscordWebhookNotifier::new(resolved_webhook_url)
             .expect("build DiscordWebhookNotifier");
 
+        let api_key = app_config
+            .load_api_key()
+            .expect("load API key from AppConfig");
         let github: Arc<dyn GitHubApi> = Arc::new(github_client);
         let notifier: Arc<dyn Notifier> = Arc::new(discord_notifier);
         let poller = Arc::new(Poller::new(db, github, notifier, Arc::new(app_config)));
 
-        let daemon_router = api::build_router(Arc::<Poller>::clone(&poller));
+        let daemon_router = api::build_router_with_api_key(Arc::<Poller>::clone(&poller), api_key);
         let daemon_task = tokio::spawn(async move {
             let _ = axum::serve(daemon_listener, daemon_router).await;
         });
@@ -758,11 +762,19 @@ impl E2eHarness {
     }
 
     async fn run_cli(&self, command: Commands) -> String {
-        let mut out = Vec::new();
-        cli::run_client_command(&self.daemon_url, &command, &mut out)
+        self.try_run_cli_with_auth(None, command)
             .await
-            .unwrap_or_else(|err| panic!("CLI command {command:?} failed: {err}"));
-        String::from_utf8(out).expect("CLI output must be valid UTF-8")
+            .unwrap_or_else(|err| panic!("CLI command failed: {err}"))
+    }
+
+    async fn try_run_cli_with_auth(
+        &self,
+        api_key: Option<&str>,
+        command: Commands,
+    ) -> anyhow::Result<String> {
+        let mut out = Vec::new();
+        cli::run_client_command_with_auth(&self.daemon_url, api_key, &command, &mut out).await?;
+        Ok(String::from_utf8(out).expect("CLI output must be valid UTF-8"))
     }
 
     fn delivered_embeds(&self) -> Vec<ParsedEmbed> {
@@ -1804,4 +1816,239 @@ async fn e2e_manual_poll_endpoint_web_assets_and_cli_subcommand_triggers_cycle_a
         }),
         "expected delivered NixOS/nixpkgs#302 row:\n{events_out}"
     );
+}
+
+#[tokio::test]
+async fn e2e_api_key_file_protects_mutations_while_reads_stay_open_and_authenticated_cli_succeeds()
+{
+    let mut initial_github = MockGitHubState::new(TEST_GITHUB_TOKEN);
+    initial_github.insert_issue(MockIssue::open(
+        DEFAULT_REPO,
+        401,
+        "nixos/nginx: reload unit hardening",
+    ));
+    initial_github.insert_pull(MockPull::open(
+        "acme/webapp",
+        402,
+        "feat(api): bearer token middleware",
+        "main",
+    ));
+
+    let secret_dir = tempfile::tempdir().expect("create secret temp dir");
+    let key_file = secret_dir.path().join("api-key.secret");
+    fs::write(&key_file, "  e2e-remote-bearer-secret-42 \n").expect("write temporary API key file");
+
+    let extra_toml = format!("api_key_file = '{}'\n", key_file.display());
+    let harness = E2eHarness::start_with_toml(initial_github, 0, &extra_toml).await;
+
+    // 1. GET /api/v1/config is open without auth, reports auth_required == true, and hides secrets.
+    let raw_cfg: Value = reqwest::get(format!("{}/api/v1/config", harness.daemon_url))
+        .await
+        .expect("GET /api/v1/config without auth")
+        .json()
+        .await
+        .expect("decode raw config JSON");
+    assert!(raw_cfg.get("api_key").is_none());
+    assert!(raw_cfg.get("api_key_file").is_none());
+
+    let public_cfg: PublicConfigResponse =
+        serde_json::from_value(raw_cfg).expect("decode PublicConfigResponse");
+    assert!(public_cfg.auth_required);
+
+    // 2. Unauthenticated CLI `list` and `events` succeed against the protected daemon.
+    let initial_list = harness
+        .try_run_cli_with_auth(
+            None,
+            Commands::List {
+                status: ItemStatusFilter::Active,
+                repo: None,
+            },
+        )
+        .await
+        .expect("unauthenticated list should succeed");
+    assert_eq!(initial_list, "No watched items.\n");
+
+    let initial_events = harness
+        .try_run_cli_with_auth(None, Commands::Events { limit: 10 })
+        .await
+        .expect("unauthenticated events should succeed");
+    assert_eq!(initial_events, "No recorded events.\n");
+
+    // 3. Unauthenticated (and wrong-key) CLI `add`, `poll`, and `remove` fail with HTTP 401.
+    for bad_key in [None, Some("wrong-secret-key")] {
+        let add_err = harness
+            .try_run_cli_with_auth(
+                bad_key,
+                Commands::Add {
+                    input: "#401".into(),
+                },
+            )
+            .await
+            .expect_err("unauthenticated add must fail");
+        assert_eq!(
+            add_err.to_string(),
+            "Daemon error (HTTP 401): missing or invalid API key"
+        );
+
+        let poll_err = harness
+            .try_run_cli_with_auth(bad_key, Commands::Poll)
+            .await
+            .expect_err("unauthenticated poll must fail");
+        assert_eq!(
+            poll_err.to_string(),
+            "Daemon error (HTTP 401): missing or invalid API key"
+        );
+
+        let rm_default_err = harness
+            .try_run_cli_with_auth(
+                bad_key,
+                Commands::Remove {
+                    target: "401".into(),
+                },
+            )
+            .await
+            .expect_err("unauthenticated default-repo remove must fail");
+        assert_eq!(
+            rm_default_err.to_string(),
+            "Daemon error (HTTP 401): missing or invalid API key"
+        );
+
+        let rm_repo_err = harness
+            .try_run_cli_with_auth(
+                bad_key,
+                Commands::Remove {
+                    target: "acme/webapp#402".into(),
+                },
+            )
+            .await
+            .expect_err("unauthenticated explicit-repo remove must fail");
+        assert_eq!(
+            rm_repo_err.to_string(),
+            "Daemon error (HTTP 401): missing or invalid API key"
+        );
+    }
+
+    // Direct HTTP POST with malformed JSON and no auth also returns 401 + WWW-Authenticate: Bearer.
+    let raw_unauth_resp = reqwest::Client::new()
+        .post(format!("{}/api/v1/items", harness.daemon_url))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body("{malformed-json")
+        .send()
+        .await
+        .expect("send raw unauthenticated POST");
+    assert_eq!(raw_unauth_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        raw_unauth_resp
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer")
+    );
+
+    // 4. Resolve client connection (api_url + trimmed api_key from api_key_file) from TOML config,
+    //    and run authenticated CLI `add`, `poll`, and `remove` end to end.
+    let client_conn =
+        resolve_client_connection_with_env(None, None, None, Some(harness.config_path()), |_| None)
+            .expect("resolve client connection from TOML");
+    assert_eq!(client_conn.api_url, harness.daemon_url);
+    assert_eq!(
+        client_conn.api_key.as_deref(),
+        Some("e2e-remote-bearer-secret-42")
+    );
+    let auth_key = client_conn.api_key.as_deref();
+
+    let add_401 = harness
+        .try_run_cli_with_auth(
+            auth_key,
+            Commands::Add {
+                input: "#401".into(),
+            },
+        )
+        .await
+        .expect("authenticated add #401 should succeed");
+    assert!(add_401.contains("Watching NixOS/nixpkgs#401 (issue):"));
+
+    let add_402 = harness
+        .try_run_cli_with_auth(
+            auth_key,
+            Commands::Add {
+                input: "acme/webapp#402".into(),
+            },
+        )
+        .await
+        .expect("authenticated add acme/webapp#402 should succeed");
+    assert!(add_402.contains("Watching acme/webapp#402 (pr):"));
+
+    // Transition upstream items and trigger an authenticated CLI poll.
+    {
+        let mut gh = harness.github_state.lock().unwrap();
+        gh.close_issue(DEFAULT_REPO, 401);
+        gh.merge_pull("acme/webapp", 402, "sha-acme-402");
+    }
+
+    let poll_out = harness
+        .try_run_cli_with_auth(auth_key, Commands::Poll)
+        .await
+        .expect("authenticated poll should succeed");
+    assert_eq!(
+        poll_out,
+        "Poll complete: checked 2 item(s), recorded 2 milestone(s), sent 2 notification(s), retried 0 notification(s).\n"
+    );
+    assert_eq!(harness.delivered_embeds().len(), 2);
+
+    // Unauthenticated list and events reflect the completed items and delivered webhooks.
+    let completed_list = harness
+        .try_run_cli_with_auth(
+            None,
+            Commands::List {
+                status: ItemStatusFilter::Completed,
+                repo: None,
+            },
+        )
+        .await
+        .expect("unauthenticated list completed should succeed");
+    assert!(completed_list.contains("NixOS/nixpkgs#401"));
+    assert!(completed_list.contains("acme/webapp#402"));
+
+    let events_after_poll = harness
+        .try_run_cli_with_auth(None, Commands::Events { limit: 10 })
+        .await
+        .expect("unauthenticated events after poll should succeed");
+    assert!(events_after_poll.contains("NixOS/nixpkgs#401"));
+    assert!(events_after_poll.contains("acme/webapp#402"));
+
+    // Authenticated remove succeeds for both bare number and explicit owner/repo#number.
+    let rm_401 = harness
+        .try_run_cli_with_auth(
+            auth_key,
+            Commands::Remove {
+                target: "401".into(),
+            },
+        )
+        .await
+        .expect("authenticated remove 401 should succeed");
+    assert_eq!(rm_401, "Removed item #401.\n");
+
+    let rm_402 = harness
+        .try_run_cli_with_auth(
+            auth_key,
+            Commands::Remove {
+                target: "acme/webapp#402".into(),
+            },
+        )
+        .await
+        .expect("authenticated remove acme/webapp#402 should succeed");
+    assert_eq!(rm_402, "Removed item acme/webapp#402.\n");
+
+    let final_list = harness
+        .try_run_cli_with_auth(
+            None,
+            Commands::List {
+                status: ItemStatusFilter::All,
+                repo: None,
+            },
+        )
+        .await
+        .expect("unauthenticated final list should succeed");
+    assert_eq!(final_list, "No watched items.\n");
 }

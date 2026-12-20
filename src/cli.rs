@@ -26,6 +26,14 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
+    /// Bearer API key for protected daemon endpoints [env: NIXPKGS_NOTIFIER_API_KEY].
+    #[arg(long, global = true, conflicts_with = "api_key_file")]
+    pub api_key: Option<String>,
+
+    /// Path to a file containing the Bearer API key [env: NIXPKGS_NOTIFIER_API_KEY_FILE].
+    #[arg(long, global = true)]
+    pub api_key_file: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -96,6 +104,8 @@ impl ServeArgs {
             discord_webhook_url_file: self.discord_webhook_url_file.clone(),
             github_token: self.github_token.clone(),
             github_token_file: self.github_token_file.clone(),
+            api_key: None,
+            api_key_file: None,
             default_repo: self.default_repo.clone(),
             branches: self.branches.clone(),
             no_branches: self.no_branches,
@@ -103,6 +113,18 @@ impl ServeArgs {
             events: self.events.clone(),
             watch: self.watch.clone(),
         }
+    }
+
+    pub fn to_overrides_with_auth(
+        &self,
+        global_config: Option<PathBuf>,
+        api_key: Option<String>,
+        api_key_file: Option<PathBuf>,
+    ) -> CliServeOverrides {
+        let mut overrides = self.to_overrides(global_config);
+        overrides.api_key = api_key;
+        overrides.api_key_file = api_key_file;
+        overrides
     }
 }
 
@@ -188,6 +210,15 @@ pub async fn run_client_command(
     command: &Commands,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
+    run_client_command_with_auth(api_url, None, command, out).await
+}
+
+pub async fn run_client_command_with_auth(
+    api_url: &str,
+    api_key: Option<&str>,
+    command: &Commands,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
     let base_url = api_url.trim_end_matches('/');
     let client = reqwest::Client::builder()
         .user_agent(concat!(
@@ -207,7 +238,7 @@ pub async fn run_client_command(
             let request = client.post(&url).json(&AddItemRequest {
                 input: input.clone(),
             });
-            let response = send_request(request, api_url).await?;
+            let response = send_request(request, api_url, api_key).await?;
             let summary: WatchedItemSummary = response
                 .json()
                 .await
@@ -222,7 +253,7 @@ pub async fn run_client_command(
                 query_params.push(("repo", slug));
             }
             let request = client.get(&url).query(&query_params);
-            let response = send_request(request, api_url).await?;
+            let response = send_request(request, api_url, api_key).await?;
             let items: Vec<WatchedItemSummary> = response
                 .json()
                 .await
@@ -233,7 +264,7 @@ pub async fn run_client_command(
             RemoveTarget::DefaultRepo { number } => {
                 let url = format!("{base_url}/api/v1/items/{number}");
                 let request = client.delete(&url);
-                let _response = send_request(request, api_url).await?;
+                let _response = send_request(request, api_url, api_key).await?;
                 writeln!(out, "Removed item #{number}.")?;
             }
             RemoveTarget::ExplicitRepo {
@@ -243,14 +274,14 @@ pub async fn run_client_command(
             } => {
                 let url = format!("{base_url}/api/v1/items/{owner}/{repo}/{number}");
                 let request = client.delete(&url);
-                let _response = send_request(request, api_url).await?;
+                let _response = send_request(request, api_url, api_key).await?;
                 writeln!(out, "Removed item {owner}/{repo}#{number}.")?;
             }
         },
         Commands::Events { limit } => {
             let url = format!("{base_url}/api/v1/events");
             let request = client.get(&url).query(&[("limit", *limit)]);
-            let response = send_request(request, api_url).await?;
+            let response = send_request(request, api_url, api_key).await?;
             let events: Vec<EventLogEntry> = response
                 .json()
                 .await
@@ -260,7 +291,7 @@ pub async fn run_client_command(
         Commands::Poll => {
             let url = format!("{base_url}/api/v1/poll");
             let request = client.post(&url);
-            let response = send_request(request, api_url).await?;
+            let response = send_request(request, api_url, api_key).await?;
             let report: PollCycleReport = response
                 .json()
                 .await
@@ -273,9 +304,13 @@ pub async fn run_client_command(
 }
 
 async fn send_request(
-    request: reqwest::RequestBuilder,
+    mut request: reqwest::RequestBuilder,
     api_url: &str,
+    api_key: Option<&str>,
 ) -> anyhow::Result<reqwest::Response> {
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        request = request.bearer_auth(key);
+    }
     let response = request.send().await.map_err(|err| {
         anyhow::anyhow!("Cannot reach nixpkgs-notifier daemon at {api_url}: {err}")
     })?;
@@ -470,7 +505,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use axum::extract::{Path, Query, State};
-    use axum::http::StatusCode;
+    use axum::http::{HeaderMap, StatusCode, header};
     use axum::response::IntoResponse;
     use axum::routing::{delete, get, post};
     use axum::{Json, Router};
@@ -860,13 +895,49 @@ events = ["pr_merged"]
         poll_report: PollCycleReport,
         fail_poll: bool,
         poll_calls: usize,
+        expected_bearer: Option<String>,
+        seen_auth_headers: Vec<Option<String>>,
+    }
+
+    fn check_mock_auth(
+        state: &mut MockDaemonState,
+        headers: &HeaderMap,
+        require_auth: bool,
+    ) -> Result<(), axum::response::Response> {
+        let provided = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        state.seen_auth_headers.push(provided.clone());
+
+        if require_auth && let Some(expected) = state.expected_bearer.as_deref() {
+            let expected_header = format!("Bearer {expected}");
+            if provided.as_deref() != Some(expected_header.as_str()) {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    [(header::WWW_AUTHENTICATE, "Bearer")],
+                    Json(ApiErrorBody {
+                        error: "missing or invalid API key".to_string(),
+                    }),
+                )
+                    .into_response());
+            }
+        }
+        Ok(())
     }
 
     async fn spawn_mock_daemon(state: Arc<Mutex<MockDaemonState>>) -> String {
         async fn add_item(
             State(state): State<Arc<Mutex<MockDaemonState>>>,
+            headers: HeaderMap,
             Json(req): Json<AddItemRequest>,
-        ) -> impl IntoResponse {
+        ) -> axum::response::Response {
+            {
+                let mut guard = state.lock().unwrap();
+                if let Err(resp) = check_mock_auth(&mut guard, &headers, true) {
+                    return resp;
+                }
+            }
             let Ok(parsed) = parse_item_input_with_repo(&req.input, DEFAULT_REPO) else {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -876,7 +947,8 @@ events = ["pr_merged"]
                         })
                         .unwrap(),
                     ),
-                );
+                )
+                    .into_response();
             };
             let title = if parsed.repo == DEFAULT_REPO {
                 "hello: 2.12.1 -> 2.12.2"
@@ -889,13 +961,16 @@ events = ["pr_merged"]
                 StatusCode::CREATED,
                 Json(serde_json::to_value(summary).unwrap()),
             )
+                .into_response()
         }
 
         async fn list_items(
             State(state): State<Arc<Mutex<MockDaemonState>>>,
+            headers: HeaderMap,
             Query(params): Query<HashMap<String, String>>,
         ) -> impl IntoResponse {
             let mut guard = state.lock().unwrap();
+            let _ = check_mock_auth(&mut guard, &headers, false);
             guard.last_status_query = params.get("status").cloned();
             guard.last_repo_query = params.get("repo").cloned();
             let filtered: Vec<WatchedItemSummary> = guard
@@ -912,9 +987,13 @@ events = ["pr_merged"]
 
         async fn remove_default_item(
             State(state): State<Arc<Mutex<MockDaemonState>>>,
+            headers: HeaderMap,
             Path(number): Path<u64>,
         ) -> impl IntoResponse {
             let mut guard = state.lock().unwrap();
+            if let Err(resp) = check_mock_auth(&mut guard, &headers, true) {
+                return resp;
+            }
             let before = guard.items.len();
             guard.items.retain(|s| {
                 !(s.item.repo.eq_ignore_ascii_case(DEFAULT_REPO) && s.item.number == number)
@@ -933,10 +1012,14 @@ events = ["pr_merged"]
 
         async fn remove_repo_item(
             State(state): State<Arc<Mutex<MockDaemonState>>>,
+            headers: HeaderMap,
             Path((owner, repo, number)): Path<(String, String, u64)>,
         ) -> impl IntoResponse {
             let slug = format!("{owner}/{repo}");
             let mut guard = state.lock().unwrap();
+            if let Err(resp) = check_mock_auth(&mut guard, &headers, true) {
+                return resp;
+            }
             let before = guard.items.len();
             guard
                 .items
@@ -955,9 +1038,11 @@ events = ["pr_merged"]
 
         async fn list_events(
             State(state): State<Arc<Mutex<MockDaemonState>>>,
+            headers: HeaderMap,
             Query(params): Query<HashMap<String, String>>,
         ) -> impl IntoResponse {
             let mut guard = state.lock().unwrap();
+            let _ = check_mock_auth(&mut guard, &headers, false);
             guard.last_events_limit = params.get("limit").and_then(|v| v.parse().ok());
             let limit = guard.last_events_limit.unwrap_or(20);
             let slice: Vec<EventLogEntry> = guard.events.iter().take(limit).cloned().collect();
@@ -966,8 +1051,12 @@ events = ["pr_merged"]
 
         async fn trigger_poll(
             State(state): State<Arc<Mutex<MockDaemonState>>>,
+            headers: HeaderMap,
         ) -> impl IntoResponse {
             let mut guard = state.lock().unwrap();
+            if let Err(resp) = check_mock_auth(&mut guard, &headers, true) {
+                return resp;
+            }
             guard.poll_calls += 1;
             if guard.fail_poll {
                 return (
@@ -1194,6 +1283,171 @@ events = ["pr_merged"]
         assert_eq!(
             poll_err.to_string(),
             "Daemon error (HTTP 502): GitHub upstream error: HTTP 503"
+        );
+    }
+
+    #[test]
+    fn parses_global_api_key_flags_before_and_after_subcommands_and_rejects_conflict() {
+        let before_add = Cli::try_parse_from([
+            "nixpkgs-notifier",
+            "--api-key",
+            "inline-secret",
+            "add",
+            "351234",
+        ])
+        .unwrap();
+        assert_eq!(before_add.api_key.as_deref(), Some("inline-secret"));
+        assert!(before_add.api_key_file.is_none());
+
+        let after_poll = Cli::try_parse_from([
+            "nixpkgs-notifier",
+            "poll",
+            "--api-key-file",
+            "/run/secrets/api-key",
+        ])
+        .unwrap();
+        assert!(after_poll.api_key.is_none());
+        assert_eq!(
+            after_poll.api_key_file,
+            Some(PathBuf::from("/run/secrets/api-key"))
+        );
+
+        let after_serve = Cli::try_parse_from([
+            "nixpkgs-notifier",
+            "serve",
+            "--api-key-file",
+            "/run/secrets/daemon-key",
+            "--discord-webhook-url-file",
+            "/run/secrets/discord",
+        ])
+        .unwrap();
+        let Commands::Serve(serve_args) = after_serve.command else {
+            panic!("expected Serve");
+        };
+        let overrides = serve_args.to_overrides_with_auth(
+            after_serve.config,
+            after_serve.api_key,
+            after_serve.api_key_file,
+        );
+        assert!(overrides.api_key.is_none());
+        assert_eq!(
+            overrides.api_key_file,
+            Some(PathBuf::from("/run/secrets/daemon-key"))
+        );
+
+        // Passing both --api-key and --api-key-file fails clap validation.
+        assert!(
+            Cli::try_parse_from([
+                "nixpkgs-notifier",
+                "--api-key",
+                "inline",
+                "--api-key-file",
+                "/run/secrets/api-key",
+                "poll",
+            ])
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_client_command_with_auth_sends_bearer_header_and_surfaces_401() {
+        let state = Arc::new(Mutex::new(MockDaemonState {
+            expected_bearer: Some("client-bearer-token".to_string()),
+            ..Default::default()
+        }));
+        let base_url = spawn_mock_daemon(Arc::clone(&state)).await;
+
+        // Unauthenticated add/poll/remove fail with HTTP 401.
+        let mut out = Vec::new();
+        let unauth_add = run_client_command(
+            &base_url,
+            &Commands::Add {
+                input: "351234".to_string(),
+            },
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            unauth_add.to_string(),
+            "Daemon error (HTTP 401): missing or invalid API key"
+        );
+
+        let mut out = Vec::new();
+        let wrong_poll =
+            run_client_command_with_auth(&base_url, Some("wrong-token"), &Commands::Poll, &mut out)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            wrong_poll.to_string(),
+            "Daemon error (HTTP 401): missing or invalid API key"
+        );
+
+        // Unauthenticated list and events still succeed.
+        let mut out = Vec::new();
+        run_client_command(
+            &base_url,
+            &Commands::List {
+                status: ItemStatusFilter::Active,
+                repo: None,
+            },
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "No watched items.\n");
+
+        // Authenticated add, poll, list, and remove attach Bearer header and succeed.
+        state.lock().unwrap().seen_auth_headers.clear();
+        let mut out = Vec::new();
+        run_client_command_with_auth(
+            &base_url,
+            Some("  client-bearer-token \n"),
+            &Commands::Add {
+                input: "351234".to_string(),
+            },
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("NixOS/nixpkgs#351234")
+        );
+
+        let mut out = Vec::new();
+        run_client_command_with_auth(
+            &base_url,
+            Some("client-bearer-token"),
+            &Commands::Poll,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("Poll complete:"));
+
+        let mut out = Vec::new();
+        run_client_command_with_auth(
+            &base_url,
+            Some("client-bearer-token"),
+            &Commands::Remove {
+                target: "351234".to_string(),
+            },
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "Removed item #351234.\n");
+
+        let headers = state.lock().unwrap().seen_auth_headers.clone();
+        assert_eq!(
+            headers,
+            vec![
+                Some("Bearer client-bearer-token".to_string()),
+                Some("Bearer client-bearer-token".to_string()),
+                Some("Bearer client-bearer-token".to_string()),
+            ]
         );
     }
 }

@@ -15,6 +15,7 @@ pub const DEFAULT_API_URL: &str = "http://127.0.0.1:8787";
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8787";
 pub const DEFAULT_DB_PATH: &str = "state.db";
 pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 300;
+pub const SYSTEM_CONFIG_PATH: &str = "/etc/nixpkgs-notifier/config.toml";
 
 pub const NIXPKGS_DEFAULT_BRANCHES: [&str; 2] = ["nixpkgs-unstable", "nixos-unstable"];
 pub const NIXPKGS_DEFAULT_BASE_BRANCHES: [&str; 3] = ["master", "staging", "staging-next"];
@@ -48,6 +49,21 @@ pub enum ConfigError {
     MissingDiscordWebhook,
     #[error("invalid integer in environment variable {name}='{value}'")]
     InvalidEnvInt { name: &'static str, value: String },
+    #[error("cannot set both {inline_key} and {file_key} in {layer}")]
+    ConflictingSecretSources {
+        layer: &'static str,
+        inline_key: &'static str,
+        file_key: &'static str,
+    },
+    #[error("API key must not be empty")]
+    EmptyApiKey,
+    #[error("API key file '{path}' is empty")]
+    EmptyApiKeyFile { path: PathBuf },
+    #[error("failed to read API key file '{path}': {source}")]
+    ReadApiKeyFile {
+        path: PathBuf,
+        source: std::io::Error,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,6 +293,8 @@ pub struct FileConfig {
     pub discord_webhook_url_file: Option<PathBuf>,
     pub github_token: Option<String>,
     pub github_token_file: Option<PathBuf>,
+    pub api_key: Option<String>,
+    pub api_key_file: Option<PathBuf>,
     pub default_repo: Option<String>,
     pub branches: Option<Vec<String>>,
     pub base_branches: Option<Vec<String>>,
@@ -303,6 +321,8 @@ impl fmt::Debug for FileConfig {
                 &self.github_token.as_ref().map(|_| "<redacted>"),
             )
             .field("github_token_file", &self.github_token_file)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("api_key_file", &self.api_key_file)
             .field("default_repo", &self.default_repo)
             .field("branches", &self.branches)
             .field("base_branches", &self.base_branches)
@@ -314,15 +334,27 @@ impl fmt::Debug for FileConfig {
 }
 
 impl FileConfig {
+    fn parse_toml_str(raw: &str, path: &Path) -> Result<Self, ConfigError> {
+        let parsed: Self = toml::from_str(raw).map_err(|source| ConfigError::ParseToml {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if parsed.api_key.is_some() && parsed.api_key_file.is_some() {
+            return Err(ConfigError::ConflictingSecretSources {
+                layer: "config TOML",
+                inline_key: "api_key",
+                file_key: "api_key_file",
+            });
+        }
+        Ok(parsed)
+    }
+
     pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
         let raw = fs::read_to_string(path).map_err(|source| ConfigError::ReadFile {
             path: path.to_path_buf(),
             source,
         })?;
-        toml::from_str(&raw).map_err(|source| ConfigError::ParseToml {
-            path: path.to_path_buf(),
-            source,
-        })
+        Self::parse_toml_str(&raw, path)
     }
 }
 
@@ -336,6 +368,8 @@ pub struct CliServeOverrides {
     pub discord_webhook_url_file: Option<PathBuf>,
     pub github_token: Option<String>,
     pub github_token_file: Option<PathBuf>,
+    pub api_key: Option<String>,
+    pub api_key_file: Option<PathBuf>,
     pub default_repo: Option<String>,
     pub branches: Option<Vec<String>>,
     pub no_branches: bool,
@@ -351,6 +385,7 @@ pub struct AppConfig {
     pub poll_interval_secs: u64,
     pub discord_webhook: SecretSource,
     pub github_token: Option<SecretSource>,
+    pub api_key: Option<SecretSource>,
     pub default_repo: String,
     pub default_rule: RepoRule,
     pub global_events: EventFilter,
@@ -391,8 +426,20 @@ where
     Some(base.join("nixpkgs-notifier").join("config.toml"))
 }
 
-fn load_config_with_env<F>(
+fn try_load_implicit_config(path: &Path) -> Result<Option<FileConfig>, ConfigError> {
+    match fs::read_to_string(path) {
+        Ok(raw) => FileConfig::parse_toml_str(&raw, path).map(Some),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ConfigError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn load_config_with_paths<F>(
     cli_config_file: Option<&Path>,
+    system_config_path: Option<&Path>,
     env_fn: &F,
 ) -> Result<Option<FileConfig>, ConfigError>
 where
@@ -405,28 +452,119 @@ where
         return FileConfig::load_from_path(&explicit_path).map(Some);
     }
 
-    if let Some(default_path) = default_config_path_with_env(env_fn) {
-        match fs::read_to_string(&default_path) {
-            Ok(raw) => {
-                let parsed = toml::from_str(&raw).map_err(|source| ConfigError::ParseToml {
-                    path: default_path,
-                    source,
-                })?;
-                return Ok(Some(parsed));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(source) => {
-                return Err(ConfigError::ReadFile {
-                    path: default_path,
-                    source,
-                });
-            }
-        }
+    if let Some(default_path) = default_config_path_with_env(env_fn)
+        && let Some(parsed) = try_load_implicit_config(&default_path)?
+    {
+        return Ok(Some(parsed));
+    }
+
+    if let Some(sys_path) = system_config_path
+        && let Some(parsed) = try_load_implicit_config(sys_path)?
+    {
+        return Ok(Some(parsed));
     }
 
     Ok(None)
+}
+
+fn parse_inline_or_file_api_key(
+    inline: Option<String>,
+    file: Option<PathBuf>,
+) -> Result<Option<SecretSource>, ConfigError> {
+    if let Some(raw) = inline {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigError::EmptyApiKey);
+        }
+        return Ok(Some(SecretSource::Value(trimmed.to_string())));
+    }
+    if let Some(path) = file {
+        if path.to_string_lossy().trim().is_empty() {
+            return Err(ConfigError::EmptyApiKey);
+        }
+        return Ok(Some(SecretSource::File(path)));
+    }
+    Ok(None)
+}
+
+fn resolve_api_key_source<F>(
+    cli_api_key: Option<String>,
+    cli_api_key_file: Option<PathBuf>,
+    file_api_key: Option<String>,
+    file_api_key_file: Option<PathBuf>,
+    env_fn: &F,
+) -> Result<Option<SecretSource>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if cli_api_key.is_some() && cli_api_key_file.is_some() {
+        return Err(ConfigError::ConflictingSecretSources {
+            layer: "CLI flags",
+            inline_key: "--api-key",
+            file_key: "--api-key-file",
+        });
+    }
+
+    let env_inline = env_fn("NIXPKGS_NOTIFIER_API_KEY");
+    let env_file_raw = env_fn("NIXPKGS_NOTIFIER_API_KEY_FILE");
+    if env_inline.is_some() && env_file_raw.is_some() {
+        return Err(ConfigError::ConflictingSecretSources {
+            layer: "environment",
+            inline_key: "NIXPKGS_NOTIFIER_API_KEY",
+            file_key: "NIXPKGS_NOTIFIER_API_KEY_FILE",
+        });
+    }
+
+    if file_api_key.is_some() && file_api_key_file.is_some() {
+        return Err(ConfigError::ConflictingSecretSources {
+            layer: "config TOML",
+            inline_key: "api_key",
+            file_key: "api_key_file",
+        });
+    }
+
+    if cli_api_key.is_some() || cli_api_key_file.is_some() {
+        return parse_inline_or_file_api_key(cli_api_key, cli_api_key_file);
+    }
+
+    if env_inline.is_some() || env_file_raw.is_some() {
+        let env_file = match env_file_raw {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ConfigError::EmptyApiKey);
+                }
+                Some(PathBuf::from(trimmed))
+            }
+            None => None,
+        };
+        return parse_inline_or_file_api_key(env_inline, env_file);
+    }
+
+    parse_inline_or_file_api_key(file_api_key, file_api_key_file)
+}
+
+fn load_secret_api_key(source: &SecretSource) -> Result<String, ConfigError> {
+    match source {
+        SecretSource::Value(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ConfigError::EmptyApiKey);
+            }
+            Ok(trimmed.to_string())
+        }
+        SecretSource::File(path) => {
+            let raw = fs::read_to_string(path).map_err(|source| ConfigError::ReadApiKeyFile {
+                path: path.clone(),
+                source,
+            })?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ConfigError::EmptyApiKeyFile { path: path.clone() });
+            }
+            Ok(trimmed.to_string())
+        }
+    }
 }
 
 impl AppConfig {
@@ -438,6 +576,7 @@ impl AppConfig {
             poll_interval_secs: DEFAULT_POLL_INTERVAL_SECS,
             discord_webhook: SecretSource::File(discord_webhook_url_file),
             github_token: None,
+            api_key: None,
             default_repo: DEFAULT_REPO.to_string(),
             default_rule,
             global_events: EventFilter::default_all(),
@@ -454,6 +593,7 @@ impl AppConfig {
             poll_interval_secs: DEFAULT_POLL_INTERVAL_SECS,
             discord_webhook: SecretSource::Value(webhook_url.into()),
             github_token: None,
+            api_key: None,
             default_repo: DEFAULT_REPO.to_string(),
             default_rule,
             global_events: EventFilter::default_all(),
@@ -508,16 +648,34 @@ impl AppConfig {
         }
     }
 
+    pub fn load_api_key(&self) -> Result<Option<String>, ConfigError> {
+        self.api_key.as_ref().map(load_secret_api_key).transpose()
+    }
+
     pub fn resolve(cli: CliServeOverrides) -> Result<Self, ConfigError> {
-        Self::resolve_with_env(cli, |key| std::env::var(key).ok())
+        Self::resolve_with_paths(cli, Some(Path::new(SYSTEM_CONFIG_PATH)), |key| {
+            std::env::var(key).ok()
+        })
     }
 
     pub fn resolve_with_env<F>(cli: CliServeOverrides, env_fn: F) -> Result<Self, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
     {
+        Self::resolve_with_paths(cli, None, env_fn)
+    }
+
+    pub fn resolve_with_paths<F>(
+        cli: CliServeOverrides,
+        system_config_path: Option<&Path>,
+        env_fn: F,
+    ) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let file_cfg =
-            load_config_with_env(cli.config_file.as_deref(), &env_fn)?.unwrap_or_default();
+            load_config_with_paths(cli.config_file.as_deref(), system_config_path, &env_fn)?
+                .unwrap_or_default();
 
         let listen = cli
             .listen
@@ -591,6 +749,14 @@ impl AppConfig {
             .map(SecretSource::Value)
             .or_else(|| file_cfg.github_token_file.map(SecretSource::File));
         let github_token = cli_token.or(env_token).or(file_token);
+
+        let api_key = resolve_api_key_source(
+            cli.api_key,
+            cli.api_key_file,
+            file_cfg.api_key,
+            file_cfg.api_key_file,
+            &env_fn,
+        )?;
 
         let raw_default_repo = cli
             .default_repo
@@ -741,6 +907,7 @@ impl AppConfig {
             poll_interval_secs,
             discord_webhook,
             github_token,
+            api_key,
             default_repo,
             default_rule,
             global_events,
@@ -797,8 +964,129 @@ impl AppConfig {
             default_repo: self.default_repo.clone(),
             default_rule: self.default_rule.to_public(),
             repos: public_repos,
+            auth_required: self.api_key.is_some(),
         }
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClientConnectionConfig {
+    pub api_url: String,
+    pub api_key: Option<String>,
+}
+
+impl fmt::Debug for ClientConnectionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientConnectionConfig")
+            .field("api_url", &self.api_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+fn resolve_api_url_from_layers<F>(
+    cli_api_url: Option<String>,
+    file_cfg: Option<&FileConfig>,
+    env_fn: &F,
+) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(url) = cli_api_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return url;
+    }
+    if let Some(url) = non_empty_env(env_fn, "NIXPKGS_NOTIFIER_API_URL") {
+        return url;
+    }
+    if let Some(cfg) = file_cfg {
+        if let Some(url) = cfg
+            .api_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return url.to_string();
+        }
+        if let Some(listen) = cfg
+            .listen
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("http://{listen}");
+        }
+    }
+    DEFAULT_API_URL.to_string()
+}
+
+pub fn resolve_client_connection(
+    cli_api_url: Option<String>,
+    cli_api_key: Option<String>,
+    cli_api_key_file: Option<PathBuf>,
+    cli_config_file: Option<&Path>,
+) -> Result<ClientConnectionConfig, ConfigError> {
+    resolve_client_connection_with_paths(
+        cli_api_url,
+        cli_api_key,
+        cli_api_key_file,
+        cli_config_file,
+        Some(Path::new(SYSTEM_CONFIG_PATH)),
+        |key| std::env::var(key).ok(),
+    )
+}
+
+pub fn resolve_client_connection_with_env<F>(
+    cli_api_url: Option<String>,
+    cli_api_key: Option<String>,
+    cli_api_key_file: Option<PathBuf>,
+    cli_config_file: Option<&Path>,
+    env_fn: F,
+) -> Result<ClientConnectionConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    resolve_client_connection_with_paths(
+        cli_api_url,
+        cli_api_key,
+        cli_api_key_file,
+        cli_config_file,
+        None,
+        env_fn,
+    )
+}
+
+pub fn resolve_client_connection_with_paths<F>(
+    cli_api_url: Option<String>,
+    cli_api_key: Option<String>,
+    cli_api_key_file: Option<PathBuf>,
+    cli_config_file: Option<&Path>,
+    system_config_path: Option<&Path>,
+    env_fn: F,
+) -> Result<ClientConnectionConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let file_cfg = load_config_with_paths(cli_config_file, system_config_path, &env_fn)?;
+    let api_url = resolve_api_url_from_layers(cli_api_url, file_cfg.as_ref(), &env_fn);
+    let (file_api_key, file_api_key_file) = match file_cfg {
+        Some(cfg) => (cfg.api_key, cfg.api_key_file),
+        None => (None, None),
+    };
+    let api_key_source = resolve_api_key_source(
+        cli_api_key,
+        cli_api_key_file,
+        file_api_key,
+        file_api_key_file,
+        &env_fn,
+    )?;
+    let api_key = api_key_source
+        .as_ref()
+        .map(load_secret_api_key)
+        .transpose()?;
+    Ok(ClientConnectionConfig { api_url, api_key })
 }
 
 pub fn resolve_client_api_url_with_env<F>(
@@ -818,23 +1106,12 @@ where
     if let Some(url) = non_empty_env(&env_fn, "NIXPKGS_NOTIFIER_API_URL") {
         return Ok(url);
     }
-    if let Some(file_cfg) = load_config_with_env(cli_config_file, &env_fn)? {
-        if let Some(url) = file_cfg
-            .api_url
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            return Ok(url);
-        }
-        if let Some(listen) = file_cfg
-            .listen
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            return Ok(format!("http://{listen}"));
-        }
-    }
-    Ok(DEFAULT_API_URL.to_string())
+    let file_cfg = load_config_with_paths(cli_config_file, None, &env_fn)?;
+    Ok(resolve_api_url_from_layers(
+        None,
+        file_cfg.as_ref(),
+        &env_fn,
+    ))
 }
 
 #[cfg(test)]
@@ -1128,5 +1405,356 @@ discord_webhook_url = "https://discord.com/api/webhooks/2/home"
         })
         .unwrap();
         assert_eq!(overridden, "http://override:9999");
+    }
+
+    #[test]
+    fn resolves_api_key_and_file_precedence_redaction_and_public_auth_required() {
+        let dir = TempDir::new().unwrap();
+        let toml_key_file = dir.path().join("toml-key");
+        let env_key_file = dir.path().join("env-key");
+        let cli_key_file = dir.path().join("cli-key");
+        fs::write(&toml_key_file, "  key-from-toml-file \n").unwrap();
+        fs::write(&env_key_file, "key-from-env-file\n").unwrap();
+        fs::write(&cli_key_file, "  key-from-cli-file\t\n").unwrap();
+
+        // 1. No API key configured -> auth_required is false.
+        let open_cfg = AppConfig::resolve_with_env(
+            CliServeOverrides {
+                discord_webhook_url: Some("https://discord.com/api/webhooks/1/abc".to_string()),
+                ..Default::default()
+            },
+            |_| None,
+        )
+        .unwrap();
+        assert!(open_cfg.api_key.is_none());
+        assert_eq!(open_cfg.load_api_key().unwrap(), None);
+        assert!(!open_cfg.to_public_config().auth_required);
+
+        // 2. Inline TOML api_key -> redacted in FileConfig, AppConfig, and ClientConnectionConfig Debug.
+        let inline_toml = dir.path().join("inline.toml");
+        fs::write(
+            &inline_toml,
+            r#"
+api_url = "https://notify.example.com"
+discord_webhook_url = "https://discord.com/api/webhooks/1/abc"
+api_key = "  top-secret-inline-key  "
+"#,
+        )
+        .unwrap();
+
+        let parsed_file = FileConfig::load_from_path(&inline_toml).unwrap();
+        let file_debug = format!("{parsed_file:?}");
+        assert!(file_debug.contains("<redacted>"));
+        assert!(!file_debug.contains("top-secret-inline-key"));
+
+        let app_from_inline = AppConfig::resolve_with_env(
+            CliServeOverrides {
+                config_file: Some(inline_toml.clone()),
+                ..Default::default()
+            },
+            |_| None,
+        )
+        .unwrap();
+        assert!(app_from_inline.to_public_config().auth_required);
+        assert_eq!(
+            app_from_inline.load_api_key().unwrap().as_deref(),
+            Some("top-secret-inline-key")
+        );
+        let app_debug = format!("{app_from_inline:?}");
+        assert!(!app_debug.contains("top-secret-inline-key"));
+
+        let client_from_inline =
+            resolve_client_connection_with_env(None, None, None, Some(&inline_toml), |_| None)
+                .unwrap();
+        assert_eq!(client_from_inline.api_url, "https://notify.example.com");
+        assert_eq!(
+            client_from_inline.api_key.as_deref(),
+            Some("top-secret-inline-key")
+        );
+        let client_debug = format!("{client_from_inline:?}");
+        assert!(client_debug.contains("<redacted>"));
+        assert!(!client_debug.contains("top-secret-inline-key"));
+
+        // 3. TOML api_key_file -> env NIXPKGS_NOTIFIER_API_KEY / _FILE -> CLI --api-key / --api-key-file.
+        let file_toml = dir.path().join("file.toml");
+        fs::write(
+            &file_toml,
+            format!(
+                "listen = '127.0.0.1:8899'\n\
+                 discord_webhook_url = 'https://discord.com/api/webhooks/1/abc'\n\
+                 api_key_file = '{}'\n",
+                toml_key_file.display()
+            ),
+        )
+        .unwrap();
+
+        let from_toml_file = AppConfig::resolve_with_env(
+            CliServeOverrides {
+                config_file: Some(file_toml.clone()),
+                ..Default::default()
+            },
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            from_toml_file.load_api_key().unwrap().as_deref(),
+            Some("key-from-toml-file")
+        );
+
+        let mut env_map = HashMap::new();
+        env_map.insert(
+            "NIXPKGS_NOTIFIER_API_KEY_FILE",
+            env_key_file.to_str().unwrap().to_string(),
+        );
+        let from_env_file = AppConfig::resolve_with_env(
+            CliServeOverrides {
+                config_file: Some(file_toml.clone()),
+                ..Default::default()
+            },
+            |k| env_map.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(
+            from_env_file.load_api_key().unwrap().as_deref(),
+            Some("key-from-env-file")
+        );
+
+        let client_from_env =
+            resolve_client_connection_with_env(None, None, None, Some(&file_toml), |k| {
+                env_map.get(k).cloned()
+            })
+            .unwrap();
+        assert_eq!(client_from_env.api_url, "http://127.0.0.1:8899");
+        assert_eq!(
+            client_from_env.api_key.as_deref(),
+            Some("key-from-env-file")
+        );
+
+        // CLI --api-key-file overrides env and TOML.
+        let from_cli_file = AppConfig::resolve_with_env(
+            CliServeOverrides {
+                config_file: Some(file_toml.clone()),
+                api_key_file: Some(cli_key_file.clone()),
+                ..Default::default()
+            },
+            |k| env_map.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(
+            from_cli_file.load_api_key().unwrap().as_deref(),
+            Some("key-from-cli-file")
+        );
+
+        // CLI --api-key overrides unreadable TOML api_key_file without touching the TOML key file.
+        let unreadable_ref_toml = dir.path().join("unreadable-ref.toml");
+        fs::write(
+            &unreadable_ref_toml,
+            "api_key_file = '/nonexistent/daemon-only/secret'\n",
+        )
+        .unwrap();
+        let client_cli_override = resolve_client_connection_with_env(
+            Some("https://override.example.com".to_string()),
+            Some("  cli-inline-override  ".to_string()),
+            None,
+            Some(&unreadable_ref_toml),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(client_cli_override.api_url, "https://override.example.com");
+        assert_eq!(
+            client_cli_override.api_key.as_deref(),
+            Some("cli-inline-override")
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_empty_and_unreadable_api_key_configs() {
+        let dir = TempDir::new().unwrap();
+
+        // 1. Conflicting api_key and api_key_file in the same TOML file.
+        let conflicting_toml = dir.path().join("conflict.toml");
+        fs::write(
+            &conflicting_toml,
+            r#"
+discord_webhook_url = "https://discord.com/api/webhooks/1/abc"
+api_key = "inline-secret"
+api_key_file = "/tmp/file-secret"
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            FileConfig::load_from_path(&conflicting_toml),
+            Err(ConfigError::ConflictingSecretSources {
+                layer: "config TOML",
+                ..
+            })
+        ));
+        assert!(matches!(
+            resolve_client_connection_with_env(None, None, None, Some(&conflicting_toml), |_| None),
+            Err(ConfigError::ConflictingSecretSources {
+                layer: "config TOML",
+                ..
+            })
+        ));
+
+        // 2. Conflicting NIXPKGS_NOTIFIER_API_KEY and NIXPKGS_NOTIFIER_API_KEY_FILE in env.
+        let mut bad_env = HashMap::new();
+        bad_env.insert("NIXPKGS_NOTIFIER_API_KEY", "inline".to_string());
+        bad_env.insert("NIXPKGS_NOTIFIER_API_KEY_FILE", "/tmp/file".to_string());
+        assert!(matches!(
+            AppConfig::resolve_with_env(
+                CliServeOverrides {
+                    discord_webhook_url: Some("https://discord.com/api/webhooks/1/abc".to_string()),
+                    ..Default::default()
+                },
+                |k| bad_env.get(k).cloned(),
+            ),
+            Err(ConfigError::ConflictingSecretSources {
+                layer: "environment",
+                ..
+            })
+        ));
+
+        // 3. Conflicting --api-key and --api-key-file in CLI layer.
+        assert!(matches!(
+            resolve_client_connection_with_env(
+                None,
+                Some("inline".to_string()),
+                Some(PathBuf::from("/tmp/file")),
+                None,
+                |_| None,
+            ),
+            Err(ConfigError::ConflictingSecretSources {
+                layer: "CLI flags",
+                ..
+            })
+        ));
+
+        // 4. Empty or whitespace-only inline key.
+        assert!(matches!(
+            resolve_client_connection_with_env(None, Some("   ".to_string()), None, None, |_| None),
+            Err(ConfigError::EmptyApiKey)
+        ));
+        let mut manual_cfg =
+            AppConfig::default_nixpkgs_with_webhook_url("https://discord.com/api/webhooks/1/abc");
+        manual_cfg.api_key = Some(SecretSource::Value("  \n\t ".to_string()));
+        assert!(matches!(
+            manual_cfg.load_api_key(),
+            Err(ConfigError::EmptyApiKey)
+        ));
+
+        // 5. Empty or whitespace-only key file.
+        let empty_key_file = dir.path().join("empty.key");
+        fs::write(&empty_key_file, "  \n\t  ").unwrap();
+        manual_cfg.api_key = Some(SecretSource::File(empty_key_file.clone()));
+        assert!(matches!(
+            manual_cfg.load_api_key(),
+            Err(ConfigError::EmptyApiKeyFile { .. })
+        ));
+        assert!(matches!(
+            resolve_client_connection_with_env(None, None, Some(empty_key_file), None, |_| None),
+            Err(ConfigError::EmptyApiKeyFile { .. })
+        ));
+
+        // 6. Unreadable / missing key file.
+        let missing_key_file = dir.path().join("missing.key");
+        manual_cfg.api_key = Some(SecretSource::File(missing_key_file.clone()));
+        assert!(matches!(
+            manual_cfg.load_api_key(),
+            Err(ConfigError::ReadApiKeyFile { .. })
+        ));
+        assert!(matches!(
+            resolve_client_connection_with_env(None, None, Some(missing_key_file), None, |_| None),
+            Err(ConfigError::ReadApiKeyFile { .. })
+        ));
+    }
+
+    #[test]
+    fn discovers_system_config_fallback_and_prefers_xdg_over_system() {
+        let dir = TempDir::new().unwrap();
+        let etc_cfg = dir.path().join("etc-config.toml");
+        let etc_key = dir.path().join("etc.key");
+        fs::write(&etc_key, "system-api-key\n").unwrap();
+        fs::write(
+            &etc_cfg,
+            format!(
+                "api_url = 'https://system.example.com'\n\
+                 listen = '0.0.0.0:8787'\n\
+                 discord_webhook_url = 'https://discord.com/api/webhooks/1/system'\n\
+                 api_key_file = '{}'\n\
+                 default_repo = 'org/system-repo'\n",
+                etc_key.display()
+            ),
+        )
+        .unwrap();
+
+        // 1. With no XDG/HOME env (e.g. systemd service), falls back to system_config_path.
+        let sys_app =
+            AppConfig::resolve_with_paths(CliServeOverrides::default(), Some(&etc_cfg), |_| None)
+                .unwrap();
+        assert_eq!(sys_app.listen, "0.0.0.0:8787");
+        assert_eq!(sys_app.default_repo, "org/system-repo");
+        assert_eq!(
+            sys_app.load_api_key().unwrap().as_deref(),
+            Some("system-api-key")
+        );
+
+        let sys_client =
+            resolve_client_connection_with_paths(None, None, None, None, Some(&etc_cfg), |_| None)
+                .unwrap();
+        assert_eq!(sys_client.api_url, "https://system.example.com");
+        assert_eq!(sys_client.api_key.as_deref(), Some("system-api-key"));
+
+        // 2. When XDG_CONFIG_HOME exists, XDG config overrides system_config_path.
+        let xdg_dir = TempDir::new().unwrap();
+        let xdg_pkg_dir = xdg_dir.path().join("nixpkgs-notifier");
+        fs::create_dir_all(&xdg_pkg_dir).unwrap();
+        fs::write(
+            xdg_pkg_dir.join("config.toml"),
+            r#"
+api_url = "https://xdg.example.com"
+discord_webhook_url = "https://discord.com/api/webhooks/1/xdg"
+api_key = "xdg-api-key"
+default_repo = "org/xdg-repo"
+"#,
+        )
+        .unwrap();
+
+        let xdg_str = xdg_dir.path().to_str().unwrap().to_string();
+        let mut env_map = HashMap::new();
+        env_map.insert("XDG_CONFIG_HOME", xdg_str);
+
+        let xdg_app =
+            AppConfig::resolve_with_paths(CliServeOverrides::default(), Some(&etc_cfg), |k| {
+                env_map.get(k).cloned()
+            })
+            .unwrap();
+        assert_eq!(xdg_app.default_repo, "org/xdg-repo");
+        assert_eq!(
+            xdg_app.load_api_key().unwrap().as_deref(),
+            Some("xdg-api-key")
+        );
+
+        let xdg_client =
+            resolve_client_connection_with_paths(None, None, None, None, Some(&etc_cfg), |k| {
+                env_map.get(k).cloned()
+            })
+            .unwrap();
+        assert_eq!(xdg_client.api_url, "https://xdg.example.com");
+        assert_eq!(xdg_client.api_key.as_deref(), Some("xdg-api-key"));
+
+        // 3. When neither XDG nor system_config_path exists, falls back cleanly to built-in defaults.
+        let missing_etc = dir.path().join("nonexistent-etc.toml");
+        let default_client = resolve_client_connection_with_paths(
+            None,
+            None,
+            None,
+            None,
+            Some(&missing_etc),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(default_client.api_url, DEFAULT_API_URL);
+        assert_eq!(default_client.api_key, None);
     }
 }

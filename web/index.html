@@ -49,24 +49,37 @@
           <span id="last-synced" class="last-synced">Not synced yet</span>
         </div>
 
-        <button id="poll-btn" type="button" class="btn btn-secondary poll-btn">
-          <svg
-            class="poll-icon"
-            viewBox="0 0 16 16"
-            width="15"
-            height="15"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.75"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
+        <div class="header-actions">
+          <button
+            id="api-key-btn"
+            type="button"
+            class="btn btn-secondary btn-api-key"
+            title="Set the server API key"
+            hidden
           >
-            <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72" />
-            <path d="M13.5 2.5v2.75h-2.75" />
-          </svg>
-          <span id="poll-btn-label">Poll Now</span>
-        </button>
+            <span class="api-key-dot" aria-hidden="true"></span>
+            <span id="api-key-btn-label">API Key</span>
+          </button>
+
+          <button id="poll-btn" type="button" class="btn btn-secondary poll-btn">
+            <svg
+              class="poll-icon"
+              viewBox="0 0 16 16"
+              width="15"
+              height="15"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72" />
+              <path d="M13.5 2.5v2.75h-2.75" />
+            </svg>
+            <span id="poll-btn-label">Poll Now</span>
+          </button>
+        </div>
       </div>
     </header>
 
@@ -248,6 +261,78 @@
       </section>
     </main>
   </div>
+
+  <dialog
+    id="api-key-dialog"
+    class="api-key-dialog"
+    aria-labelledby="api-key-dialog-title"
+    aria-describedby="api-key-dialog-message"
+  >
+    <div class="api-key-dialog-card">
+      <div class="api-key-dialog-header">
+        <h2 id="api-key-dialog-title" class="api-key-dialog-title">API Key</h2>
+        <button
+          id="api-key-dialog-close"
+          type="button"
+          class="banner-close api-key-dialog-close"
+          aria-label="Close API key dialog"
+        >
+          &times;
+        </button>
+      </div>
+
+      <p id="api-key-dialog-message" class="api-key-dialog-message">
+        Enter the server API key to add, remove, or poll watched items.
+      </p>
+
+      <form id="api-key-form" class="api-key-form" novalidate>
+        <label for="api-key-input" class="api-key-label">
+          Server API key
+        </label>
+        <input
+          id="api-key-input"
+          name="api_key"
+          type="password"
+          class="api-key-input"
+          placeholder="Enter API key"
+          autocomplete="current-password"
+          spellcheck="false"
+        >
+        <p class="api-key-hint">
+          This browser stores the key locally and sends it only with change and poll requests.
+        </p>
+
+        <p id="api-key-error" class="api-key-error" role="alert" hidden></p>
+
+        <div class="api-key-actions">
+          <button
+            id="api-key-clear"
+            type="button"
+            class="btn btn-danger-outline api-key-clear"
+            hidden
+          >
+            Clear Key
+          </button>
+          <div class="api-key-actions-end">
+            <button
+              id="api-key-cancel"
+              type="button"
+              class="btn btn-secondary"
+            >
+              Cancel
+            </button>
+            <button
+              id="api-key-save"
+              type="submit"
+              class="btn btn-primary"
+            >
+              Save Key
+            </button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </dialog>
 
   <script type="module" src="/assets/app.js"></script>
 </body>

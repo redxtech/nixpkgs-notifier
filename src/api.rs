@@ -2,8 +2,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{FromRef, FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -110,7 +111,93 @@ impl IntoResponse for ApiError {
     }
 }
 
+#[derive(Clone)]
+struct ApiState {
+    service: Arc<dyn ItemService>,
+    api_key: Option<Arc<str>>,
+}
+
+impl FromRef<ApiState> for Arc<dyn ItemService> {
+    fn from_ref(state: &ApiState) -> Self {
+        Arc::clone(&state.service)
+    }
+}
+
+fn constant_time_eq(expected: &[u8], provided: &[u8]) -> bool {
+    let mut diff = expected.len() ^ provided.len();
+    let max_len = expected.len().max(provided.len());
+    for idx in 0..max_len {
+        let a = std::hint::black_box(expected.get(idx).copied().unwrap_or(0));
+        let b = std::hint::black_box(provided.get(idx).copied().unwrap_or(0));
+        diff |= usize::from(a ^ b);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+struct AuthRejection;
+
+impl IntoResponse for AuthRejection {
+    fn into_response(self) -> Response {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(ApiErrorBody {
+                error: "missing or invalid API key".to_string(),
+            }),
+        )
+            .into_response()
+    }
+}
+
+struct RequireApiKey;
+
+impl FromRequestParts<ApiState> for RequireApiKey {
+    type Rejection = AuthRejection;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ApiState,
+    ) -> Result<Self, Self::Rejection> {
+        let Some(expected) = state.api_key.as_deref() else {
+            return Ok(Self);
+        };
+
+        let mut auth_headers = parts.headers.get_all(header::AUTHORIZATION).iter();
+        let Some(raw_header) = auth_headers.next() else {
+            return Err(AuthRejection);
+        };
+        if auth_headers.next().is_some() {
+            return Err(AuthRejection);
+        }
+
+        let raw = raw_header.to_str().map_err(|_| AuthRejection)?.trim();
+        let provided_token = match raw.get(..7) {
+            Some(prefix) if prefix.eq_ignore_ascii_case("bearer ") => raw[7..].trim(),
+            _ => return Err(AuthRejection),
+        };
+
+        if !constant_time_eq(expected.as_bytes(), provided_token.as_bytes()) {
+            return Err(AuthRejection);
+        }
+
+        Ok(Self)
+    }
+}
+
 pub fn build_router(service: Arc<dyn ItemService>) -> Router {
+    build_router_with_api_key(service, None)
+}
+
+pub fn build_router_with_api_key(service: Arc<dyn ItemService>, api_key: Option<String>) -> Router {
+    let normalized_api_key = api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .map(Arc::<str>::from);
+    let state = ApiState {
+        service,
+        api_key: normalized_api_key,
+    };
+
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/config", get(get_config))
@@ -122,7 +209,7 @@ pub fn build_router(service: Arc<dyn ItemService>) -> Router {
         )
         .route("/api/v1/events", get(list_events))
         .route("/api/v1/poll", post(trigger_poll))
-        .with_state(service)
+        .with_state(state)
         .merge(crate::web::build_web_router())
 }
 
@@ -172,6 +259,7 @@ async fn get_config(State(service): State<Arc<dyn ItemService>>) -> Json<PublicC
 }
 
 async fn add_item(
+    _auth: RequireApiKey,
     State(service): State<Arc<dyn ItemService>>,
     payload: Result<Json<AddItemRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<WatchedItemSummary>), ApiError> {
@@ -210,6 +298,7 @@ async fn list_items(
 }
 
 async fn remove_default_item(
+    _auth: RequireApiKey,
     State(service): State<Arc<dyn ItemService>>,
     number: Result<Path<u64>, PathRejection>,
 ) -> Result<StatusCode, ApiError> {
@@ -225,6 +314,7 @@ async fn remove_default_item(
 }
 
 async fn remove_repo_item(
+    _auth: RequireApiKey,
     State(service): State<Arc<dyn ItemService>>,
     path: Result<Path<(String, String, u64)>, PathRejection>,
 ) -> Result<StatusCode, ApiError> {
@@ -255,6 +345,7 @@ async fn list_events(
 }
 
 async fn trigger_poll(
+    _auth: RequireApiKey,
     State(service): State<Arc<dyn ItemService>>,
 ) -> Result<Json<PollCycleReport>, ApiError> {
     let report = service.trigger_poll().await?;
@@ -334,6 +425,7 @@ mod tests {
                         ],
                     },
                     repos,
+                    auth_required: false,
                 },
                 items: Vec::new(),
                 events: Vec::new(),
@@ -391,6 +483,10 @@ mod tests {
 
         fn poll_calls(&self) -> usize {
             self.state.lock().unwrap().poll_calls
+        }
+
+        fn set_auth_required(&self, auth_required: bool) {
+            self.state.lock().unwrap().public_config.auth_required = auth_required;
         }
     }
 
@@ -605,7 +701,22 @@ mod tests {
         uri: &str,
         json_body: Option<&str>,
     ) -> (StatusCode, Bytes) {
+        let (status, _headers, bytes) =
+            send_request_with_auth(router, method, uri, None, json_body).await;
+        (status, bytes)
+    }
+
+    async fn send_request_with_auth(
+        router: &Router,
+        method: Method,
+        uri: &str,
+        authorization: Option<&str>,
+        json_body: Option<&str>,
+    ) -> (StatusCode, axum::http::HeaderMap, Bytes) {
         let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(auth_val) = authorization {
+            builder = builder.header(header::AUTHORIZATION, auth_val);
+        }
         let body = match json_body {
             Some(raw) => {
                 builder = builder.header(header::CONTENT_TYPE, "application/json");
@@ -616,8 +727,9 @@ mod tests {
         let request = builder.body(body).unwrap();
         let response = router.clone().oneshot(request).await.unwrap();
         let status = response.status();
+        let headers = response.headers().clone();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        (status, bytes)
+        (status, headers, bytes)
     }
 
     #[tokio::test]
@@ -648,9 +760,12 @@ mod tests {
         assert!(raw_json.get("discord_webhook_url_file").is_none());
         assert!(raw_json.get("github_token").is_none());
         assert!(raw_json.get("github_token_file").is_none());
+        assert!(raw_json.get("api_key").is_none());
+        assert!(raw_json.get("api_key_file").is_none());
         assert!(raw_json.get("db_path").is_none());
 
         let decoded: PublicConfigResponse = serde_json::from_slice(&body).unwrap();
+        assert!(!decoded.auth_required);
         assert_eq!(decoded.default_repo, "NixOS/nixpkgs");
         assert_eq!(
             decoded.default_rule.branches,
@@ -1081,5 +1196,197 @@ mod tests {
         let err_internal: ApiErrorBody = serde_json::from_slice(&body_internal).unwrap();
         assert!(err_internal.error.contains("internal error"));
         assert_eq!(service.poll_calls(), 3);
+    }
+
+    #[test]
+    fn constant_time_eq_compares_bytes_accurately_across_lengths_and_null_bytes() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"secret-key-123", b"secret-key-123"));
+        assert!(!constant_time_eq(b"secret-key-123", b"Xecret-key-123"));
+        assert!(!constant_time_eq(b"secret-key-123", b"secret-Xey-123"));
+        assert!(!constant_time_eq(b"secret-key-123", b"secret-key-12X"));
+        assert!(!constant_time_eq(b"secret-key-123", b"secret-key-12"));
+        assert!(!constant_time_eq(b"secret-key-12", b"secret-key-123"));
+        assert!(!constant_time_eq(b"\0", b""));
+        assert!(!constant_time_eq(b"abc\0", b"abc"));
+    }
+
+    #[tokio::test]
+    async fn build_router_with_api_key_protects_mutations_and_poll_while_keeping_reads_open() {
+        let service = Arc::new(MockItemService::new());
+        service.set_auth_required(true);
+        service.insert_item(make_summary(351234, ItemKind::Pr, TrackingStatus::Active));
+        service.insert_item(make_repo_summary(
+            "nix-community/home-manager",
+            5432,
+            ItemKind::Pr,
+            TrackingStatus::Active,
+        ));
+        service.set_events(vec![make_event(
+            1,
+            DEFAULT_REPO,
+            351234,
+            Milestone::PrMerged,
+        )]);
+
+        let router =
+            build_router_with_api_key(service.clone(), Some("  s3cr3t-api-key \n".to_string()));
+
+        // 1. Read endpoints and embedded web assets remain open without Authorization.
+        for open_uri in [
+            "/api/v1/health",
+            "/api/v1/config",
+            "/api/v1/items",
+            "/api/v1/events",
+            "/",
+            "/assets/app.js",
+        ] {
+            let (status, _headers, body) =
+                send_request_with_auth(&router, Method::GET, open_uri, None, None).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "expected 200 OK on open route {open_uri}"
+            );
+            if open_uri == "/api/v1/config" {
+                let cfg: PublicConfigResponse = serde_json::from_slice(&body).unwrap();
+                assert!(cfg.auth_required);
+            }
+        }
+
+        // 2. Protected routes reject missing, wrong, non-Bearer, and empty tokens with 401 + WWW-Authenticate: Bearer,
+        //    EVEN BEFORE JSON body or path parameter validation!
+        let bad_headers: [Option<&str>; 6] = [
+            None,
+            Some("Bearer wrong-key"),
+            Some("Basic dXNlcjpwYXNz"),
+            Some("Token s3cr3t-api-key"),
+            Some("Bearer    "),
+            Some("Bearer"),
+        ];
+
+        for bad_auth in bad_headers {
+            // Malformed JSON on POST /api/v1/items must still get 401 (not 400).
+            let (post_status, post_headers, post_body) = send_request_with_auth(
+                &router,
+                Method::POST,
+                "/api/v1/items",
+                bad_auth,
+                Some("{malformed-json"),
+            )
+            .await;
+            assert_eq!(post_status, StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                post_headers
+                    .get(header::WWW_AUTHENTICATE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("Bearer")
+            );
+            let err: ApiErrorBody = serde_json::from_slice(&post_body).unwrap();
+            assert_eq!(err.error, "missing or invalid API key");
+
+            // Invalid path param on DELETE /api/v1/items/{number} must also get 401 (not 400).
+            let (del_status, del_headers, del_body) = send_request_with_auth(
+                &router,
+                Method::DELETE,
+                "/api/v1/items/notanumber",
+                bad_auth,
+                None,
+            )
+            .await;
+            assert_eq!(del_status, StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                del_headers
+                    .get(header::WWW_AUTHENTICATE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("Bearer")
+            );
+            let del_err: ApiErrorBody = serde_json::from_slice(&del_body).unwrap();
+            assert_eq!(del_err.error, "missing or invalid API key");
+
+            let (del_repo_status, del_repo_headers, _) = send_request_with_auth(
+                &router,
+                Method::DELETE,
+                "/api/v1/items/nix-community/home-manager/5432",
+                bad_auth,
+                None,
+            )
+            .await;
+            assert_eq!(del_repo_status, StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                del_repo_headers
+                    .get(header::WWW_AUTHENTICATE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("Bearer")
+            );
+
+            let (poll_status, poll_headers, _) =
+                send_request_with_auth(&router, Method::POST, "/api/v1/poll", bad_auth, None).await;
+            assert_eq!(poll_status, StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                poll_headers
+                    .get(header::WWW_AUTHENTICATE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("Bearer")
+            );
+        }
+        assert_eq!(
+            service.poll_calls(),
+            0,
+            "unauthorized poll attempts must not invoke ItemService::trigger_poll"
+        );
+
+        // 3. Valid Bearer token (including case-insensitive scheme and trimmed token) succeeds.
+        let (add_status, _, _) = send_request_with_auth(
+            &router,
+            Method::POST,
+            "/api/v1/items",
+            Some("Bearer s3cr3t-api-key"),
+            Some(r#"{"input":"999111"}"#),
+        )
+        .await;
+        assert_eq!(add_status, StatusCode::CREATED);
+
+        // With valid Bearer token, malformed JSON now reaches payload validation (400 Bad Request).
+        let (malformed_authed, _, _) = send_request_with_auth(
+            &router,
+            Method::POST,
+            "/api/v1/items",
+            Some("bearer   s3cr3t-api-key  "),
+            Some("{malformed-json"),
+        )
+        .await;
+        assert_eq!(malformed_authed, StatusCode::BAD_REQUEST);
+
+        let (poll_ok, _, _) = send_request_with_auth(
+            &router,
+            Method::POST,
+            "/api/v1/poll",
+            Some("BEARER s3cr3t-api-key"),
+            None,
+        )
+        .await;
+        assert_eq!(poll_ok, StatusCode::OK);
+        assert_eq!(service.poll_calls(), 1);
+
+        let (del_default_ok, _, _) = send_request_with_auth(
+            &router,
+            Method::DELETE,
+            "/api/v1/items/351234",
+            Some("Bearer s3cr3t-api-key"),
+            None,
+        )
+        .await;
+        assert_eq!(del_default_ok, StatusCode::NO_CONTENT);
+
+        let (del_repo_ok, _, _) = send_request_with_auth(
+            &router,
+            Method::DELETE,
+            "/api/v1/items/nix-community/home-manager/5432",
+            Some("bearer s3cr3t-api-key"),
+            None,
+        )
+        .await;
+        assert_eq!(del_repo_ok, StatusCode::NO_CONTENT);
     }
 }

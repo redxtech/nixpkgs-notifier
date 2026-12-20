@@ -1,6 +1,7 @@
 const AUTO_REFRESH_INTERVAL_MS = 15_000;
 const EVENTS_LIMIT = 50;
 const DEFAULT_REPO = "NixOS/nixpkgs";
+const API_KEY_STORAGE_KEY = "nixpkgs_notifier_api_key";
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const REPO_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
 
@@ -93,6 +94,11 @@ const state = {
   refreshInFlight: false,
 };
 
+let memoryApiKey = "";
+let storageFallbackActive = false;
+let pendingAuthAction = null;
+let pointerStartedInsideDialogCard = false;
+
 const dom = {
   defaultRepoChip: document.getElementById("default-repo-chip"),
   configSummaryChip: document.getElementById("config-summary-chip"),
@@ -100,6 +106,8 @@ const dom = {
   healthBadge: document.getElementById("health-badge"),
   healthText: document.getElementById("health-text"),
   lastSynced: document.getElementById("last-synced"),
+  apiKeyBtn: document.getElementById("api-key-btn"),
+  apiKeyBtnLabel: document.getElementById("api-key-btn-label"),
   pollBtn: document.getElementById("poll-btn"),
   pollBtnLabel: document.getElementById("poll-btn-label"),
   statusBanner: document.getElementById("status-banner"),
@@ -120,10 +128,19 @@ const dom = {
   itemsContainer: document.getElementById("items-container"),
   eventsCount: document.getElementById("events-count"),
   eventsContainer: document.getElementById("events-container"),
+  apiKeyDialog: document.getElementById("api-key-dialog"),
+  apiKeyDialogClose: document.getElementById("api-key-dialog-close"),
+  apiKeyDialogMessage: document.getElementById("api-key-dialog-message"),
+  apiKeyForm: document.getElementById("api-key-form"),
+  apiKeyInput: document.getElementById("api-key-input"),
+  apiKeyError: document.getElementById("api-key-error"),
+  apiKeyClear: document.getElementById("api-key-clear"),
+  apiKeyCancel: document.getElementById("api-key-cancel"),
+  apiKeySave: document.getElementById("api-key-save"),
 };
 
 /**
- * Create a DOM element safely without innerHTML.
+ * Create a DOM element safely using standard DOM APIs.
  */
 function el(tag, attrs = null, children = null) {
   const node = document.createElement(tag);
@@ -364,6 +381,232 @@ function hideBanner(container) {
   container.hidden = true;
 }
 
+function getStoredApiKey() {
+  if (storageFallbackActive) {
+    return memoryApiKey;
+  }
+  try {
+    const value = window.localStorage.getItem(API_KEY_STORAGE_KEY);
+    return typeof value === "string" ? value.trim() : "";
+  } catch {
+    storageFallbackActive = true;
+    return memoryApiKey;
+  }
+}
+
+function setStoredApiKey(rawKey) {
+  const trimmed = typeof rawKey === "string" ? rawKey.trim() : "";
+  memoryApiKey = trimmed;
+  try {
+    if (trimmed) {
+      window.localStorage.setItem(API_KEY_STORAGE_KEY, trimmed);
+    } else {
+      window.localStorage.removeItem(API_KEY_STORAGE_KEY);
+    }
+    storageFallbackActive = false;
+  } catch {
+    storageFallbackActive = true;
+  }
+}
+
+function clearStoredApiKey() {
+  memoryApiKey = "";
+  try {
+    window.localStorage.removeItem(API_KEY_STORAGE_KEY);
+    storageFallbackActive = false;
+  } catch {
+    storageFallbackActive = true;
+  }
+}
+
+function hasStoredApiKey() {
+  return getStoredApiKey().length > 0;
+}
+
+function requiresApiKeyBeforeRequest() {
+  return state.config?.auth_required === true && !hasStoredApiKey();
+}
+
+function renderApiKeyControl() {
+  if (!dom.apiKeyBtn) {
+    return;
+  }
+  const keyPresent = hasStoredApiKey();
+  const authRequired = state.config?.auth_required === true;
+  const shouldShow = authRequired || keyPresent;
+
+  dom.apiKeyBtn.hidden = !shouldShow;
+  dom.apiKeyBtn.classList.toggle("is-set", keyPresent);
+  if (dom.apiKeyBtnLabel) {
+    dom.apiKeyBtnLabel.textContent = keyPresent ? "API Key Set" : "API Key";
+  }
+  dom.apiKeyBtn.title = keyPresent
+    ? "Update or clear the stored API key"
+    : "Set the server API key";
+}
+
+function isApiKeyDialogOpen() {
+  if (!dom.apiKeyDialog) {
+    return false;
+  }
+  return (
+    Boolean(dom.apiKeyDialog.open) || dom.apiKeyDialog.hasAttribute("open")
+  );
+}
+
+function showApiKeyInlineError(message) {
+  if (!dom.apiKeyError) {
+    return;
+  }
+  dom.apiKeyError.textContent = message;
+  dom.apiKeyError.hidden = false;
+}
+
+function hideApiKeyInlineError() {
+  if (!dom.apiKeyError) {
+    return;
+  }
+  dom.apiKeyError.textContent = "";
+  dom.apiKeyError.hidden = true;
+}
+
+function openApiKeyDialog({ mode = "manual" } = {}) {
+  if (!dom.apiKeyDialog) {
+    return;
+  }
+
+  const keyPresent = hasStoredApiKey();
+  hideApiKeyInlineError();
+
+  if (dom.apiKeyDialogMessage) {
+    if (mode === "rejected") {
+      dom.apiKeyDialogMessage.textContent =
+        "The server rejected the API key. Enter a valid key to continue.";
+      dom.apiKeyDialogMessage.className = "api-key-dialog-message is-error";
+    } else if (mode === "required") {
+      dom.apiKeyDialogMessage.textContent =
+        "This server requires an API key for changes. Enter the server API key to continue.";
+      dom.apiKeyDialogMessage.className = "api-key-dialog-message is-notice";
+    } else if (keyPresent) {
+      dom.apiKeyDialogMessage.textContent =
+        "Update the stored server API key, or clear it from this browser.";
+      dom.apiKeyDialogMessage.className = "api-key-dialog-message";
+    } else {
+      dom.apiKeyDialogMessage.textContent =
+        "Enter the server API key to add, remove, or poll watched items.";
+      dom.apiKeyDialogMessage.className = "api-key-dialog-message";
+    }
+  }
+
+  if (dom.apiKeyClear) {
+    dom.apiKeyClear.hidden = !keyPresent;
+  }
+
+  if (dom.apiKeyInput) {
+    dom.apiKeyInput.value = "";
+    dom.apiKeyInput.placeholder = keyPresent
+      ? "Enter new API key"
+      : "Enter API key";
+  }
+
+  if (!isApiKeyDialogOpen()) {
+    if (typeof dom.apiKeyDialog.showModal === "function") {
+      try {
+        dom.apiKeyDialog.classList.remove("is-fallback-modal");
+        dom.apiKeyDialog.showModal();
+      } catch {
+        dom.apiKeyDialog.classList.add("is-fallback-modal");
+        dom.apiKeyDialog.setAttribute("open", "");
+      }
+    } else {
+      dom.apiKeyDialog.classList.add("is-fallback-modal");
+      dom.apiKeyDialog.setAttribute("open", "");
+    }
+  }
+
+  if (dom.apiKeyInput) {
+    dom.apiKeyInput.focus();
+  }
+}
+
+function closeApiKeyDialog() {
+  if (!dom.apiKeyDialog) {
+    return;
+  }
+  hideApiKeyInlineError();
+  if (dom.apiKeyInput) {
+    dom.apiKeyInput.value = "";
+  }
+  if (
+    typeof dom.apiKeyDialog.close === "function" &&
+    dom.apiKeyDialog.open &&
+    !dom.apiKeyDialog.classList.contains("is-fallback-modal")
+  ) {
+    dom.apiKeyDialog.close();
+  } else {
+    dom.apiKeyDialog.removeAttribute("open");
+    dom.apiKeyDialog.classList.remove("is-fallback-modal");
+  }
+}
+
+function dismissApiKeyDialog() {
+  pendingAuthAction = null;
+  closeApiKeyDialog();
+}
+
+function promptForApiKey({ mode, onAuthenticated }) {
+  pendingAuthAction =
+    typeof onAuthenticated === "function" ? onAuthenticated : null;
+  openApiKeyDialog({ mode });
+}
+
+function handleApiKeyFormSubmit(event) {
+  event.preventDefault();
+  const candidate = dom.apiKeyInput ? dom.apiKeyInput.value.trim() : "";
+  if (!candidate) {
+    showApiKeyInlineError(
+      hasStoredApiKey()
+        ? "Enter a new API key, or select Clear Key to remove the stored key."
+        : "Enter an API key before you save."
+    );
+    if (dom.apiKeyInput) {
+      dom.apiKeyInput.focus();
+    }
+    return;
+  }
+
+  setStoredApiKey(candidate);
+  renderApiKeyControl();
+
+  const actionToResume = pendingAuthAction;
+  pendingAuthAction = null;
+  closeApiKeyDialog();
+
+  if (typeof actionToResume === "function") {
+    void actionToResume();
+  } else {
+    showBanner(
+      dom.statusBanner,
+      dom.statusBannerText,
+      "info",
+      "Saved the API key in this browser."
+    );
+  }
+}
+
+function handleApiKeyClear() {
+  clearStoredApiKey();
+  renderApiKeyControl();
+  pendingAuthAction = null;
+  closeApiKeyDialog();
+  showBanner(
+    dom.statusBanner,
+    dom.statusBannerText,
+    "info",
+    "Cleared the stored API key from this browser."
+  );
+}
+
 async function parseErrorMessage(response) {
   const fallback = `Request failed (HTTP ${response.status}).`;
   try {
@@ -386,10 +629,20 @@ async function parseErrorMessage(response) {
 }
 
 async function requestJson(url, options = {}) {
+  const method = String(options.method || "GET").toUpperCase();
   const headers = new Headers(options.headers || {});
   headers.set("Accept", "application/json");
   if (options.body !== undefined && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
+  }
+  if (
+    (method === "POST" || method === "DELETE") &&
+    !headers.has("Authorization")
+  ) {
+    const apiKey = getStoredApiKey();
+    if (apiKey) {
+      headers.set("Authorization", `Bearer ${apiKey}`);
+    }
   }
 
   const response = await fetch(url, {
@@ -440,6 +693,8 @@ async function refreshHealth() {
 }
 
 function renderConfigSection() {
+  renderApiKeyControl();
+
   const defaultRepo = getActiveDefaultRepo();
   if (dom.defaultRepoChip) {
     dom.defaultRepoChip.textContent = defaultRepo;
@@ -1211,21 +1466,17 @@ function renderEventsSection() {
   dom.eventsContainer.replaceChildren(table);
 }
 
-async function handleIngestSubmit(event) {
-  event.preventDefault();
+async function submitWatchItem(rawValue) {
   if (state.isSubmitting) {
     return;
   }
 
-  const rawValue = dom.ingestInput.value.trim();
-  if (!rawValue) {
-    showBanner(
-      dom.ingestFeedback,
-      dom.ingestFeedbackText,
-      "error",
-      "Enter a number, owner/repo#number, or a GitHub pull request or issue URL."
-    );
-    dom.ingestInput.focus();
+  if (requiresApiKeyBeforeRequest()) {
+    hideBanner(dom.ingestFeedback);
+    promptForApiKey({
+      mode: "required",
+      onAuthenticated: () => submitWatchItem(rawValue),
+    });
     return;
   }
 
@@ -1240,7 +1491,10 @@ async function handleIngestSubmit(event) {
     });
 
     const kindLabel = formatKindLabel(data.kind);
-    const itemRef = formatItemRef(data.repo || getActiveDefaultRepo(), data.number);
+    const itemRef = formatItemRef(
+      data.repo || getActiveDefaultRepo(),
+      data.number
+    );
     const completedNote =
       data.tracking_status === "completed" ? " (completed)" : "";
 
@@ -1260,9 +1514,19 @@ async function handleIngestSubmit(event) {
       );
     }
 
-    dom.ingestInput.value = "";
+    if (dom.ingestInput.value.trim() === rawValue) {
+      dom.ingestInput.value = "";
+    }
     await refreshDashboard({ silent: true });
   } catch (err) {
+    if (err && err.status === 401) {
+      hideBanner(dom.ingestFeedback);
+      promptForApiKey({
+        mode: "rejected",
+        onAuthenticated: () => submitWatchItem(rawValue),
+      });
+      return;
+    }
     showBanner(
       dom.ingestFeedback,
       dom.ingestFeedbackText,
@@ -1276,11 +1540,40 @@ async function handleIngestSubmit(event) {
   }
 }
 
+async function handleIngestSubmit(event) {
+  event.preventDefault();
+  if (state.isSubmitting) {
+    return;
+  }
+
+  const rawValue = dom.ingestInput.value.trim();
+  if (!rawValue) {
+    showBanner(
+      dom.ingestFeedback,
+      dom.ingestFeedbackText,
+      "error",
+      "Enter a number, owner/repo#number, or a GitHub pull request or issue URL."
+    );
+    dom.ingestInput.focus();
+    return;
+  }
+
+  await submitWatchItem(rawValue);
+}
+
 async function handleRemoveItem(item) {
   const number = item.number;
   const repo = typeof item.repo === "string" ? item.repo.trim() : "";
   const identityKey = itemIdentityKey(repo, number);
   if (state.removingKeys.has(identityKey)) {
+    return;
+  }
+
+  if (requiresApiKeyBeforeRequest()) {
+    promptForApiKey({
+      mode: "required",
+      onAuthenticated: () => handleRemoveItem(item),
+    });
     return;
   }
 
@@ -1318,6 +1611,13 @@ async function handleRemoveItem(item) {
   } catch (err) {
     state.removingKeys.delete(identityKey);
     renderItemsSection();
+    if (err && err.status === 401) {
+      promptForApiKey({
+        mode: "rejected",
+        onAuthenticated: () => handleRemoveItem(item),
+      });
+      return;
+    }
     showBanner(
       dom.statusBanner,
       dom.statusBannerText,
@@ -1329,6 +1629,14 @@ async function handleRemoveItem(item) {
 
 async function handleManualPoll() {
   if (state.isPolling) {
+    return;
+  }
+
+  if (requiresApiKeyBeforeRequest()) {
+    promptForApiKey({
+      mode: "required",
+      onAuthenticated: () => handleManualPoll(),
+    });
     return;
   }
 
@@ -1360,6 +1668,13 @@ async function handleManualPoll() {
     showBanner(dom.statusBanner, dom.statusBannerText, "success", summary);
     await refreshDashboard({ silent: true });
   } catch (err) {
+    if (err && err.status === 401) {
+      promptForApiKey({
+        mode: "rejected",
+        onAuthenticated: () => handleManualPoll(),
+      });
+      return;
+    }
     showBanner(
       dom.statusBanner,
       dom.statusBannerText,
@@ -1387,6 +1702,79 @@ function setStatusFilter(nextStatus) {
 function attachEventListeners() {
   dom.ingestForm.addEventListener("submit", handleIngestSubmit);
   dom.pollBtn.addEventListener("click", handleManualPoll);
+
+  if (dom.apiKeyBtn) {
+    dom.apiKeyBtn.addEventListener("click", () => {
+      pendingAuthAction = null;
+      openApiKeyDialog({ mode: "manual" });
+    });
+  }
+
+  if (dom.apiKeyForm) {
+    dom.apiKeyForm.addEventListener("submit", handleApiKeyFormSubmit);
+  }
+
+  if (dom.apiKeyInput) {
+    dom.apiKeyInput.addEventListener("input", hideApiKeyInlineError);
+  }
+
+  if (dom.apiKeyClear) {
+    dom.apiKeyClear.addEventListener("click", handleApiKeyClear);
+  }
+
+  if (dom.apiKeyCancel) {
+    dom.apiKeyCancel.addEventListener("click", dismissApiKeyDialog);
+  }
+
+  if (dom.apiKeyDialogClose) {
+    dom.apiKeyDialogClose.addEventListener("click", dismissApiKeyDialog);
+  }
+
+  if (dom.apiKeyDialog) {
+    dom.apiKeyDialog.addEventListener("cancel", () => {
+      pendingAuthAction = null;
+    });
+
+    dom.apiKeyDialog.addEventListener("close", () => {
+      if (!isApiKeyDialogOpen()) {
+        pendingAuthAction = null;
+        hideApiKeyInlineError();
+        if (dom.apiKeyInput) {
+          dom.apiKeyInput.value = "";
+        }
+      }
+    });
+
+    dom.apiKeyDialog.addEventListener("pointerdown", (event) => {
+      pointerStartedInsideDialogCard = event.target !== dom.apiKeyDialog;
+    });
+
+    dom.apiKeyDialog.addEventListener("click", (event) => {
+      const startedInside = pointerStartedInsideDialogCard;
+      pointerStartedInsideDialogCard = false;
+      if (event.target === dom.apiKeyDialog && !startedInside) {
+        dismissApiKeyDialog();
+      }
+    });
+  }
+
+  document.addEventListener("keydown", (event) => {
+    if (
+      event.key === "Escape" &&
+      dom.apiKeyDialog &&
+      dom.apiKeyDialog.classList.contains("is-fallback-modal") &&
+      isApiKeyDialogOpen()
+    ) {
+      event.preventDefault();
+      dismissApiKeyDialog();
+    }
+  });
+
+  window.addEventListener("storage", (event) => {
+    if (event.key === API_KEY_STORAGE_KEY || event.key === null) {
+      renderApiKeyControl();
+    }
+  });
 
   dom.statusBannerClose.addEventListener("click", () => {
     hideBanner(dom.statusBanner);
@@ -1442,6 +1830,7 @@ function attachEventListeners() {
 }
 
 function init() {
+  renderApiKeyControl();
   attachEventListeners();
   refreshDashboard({ silent: false });
 }

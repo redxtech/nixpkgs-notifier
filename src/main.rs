@@ -11,6 +11,7 @@ use nixpkgs_notifier::api;
 use nixpkgs_notifier::cli::{self, Cli, Commands, ServeArgs};
 use nixpkgs_notifier::config::{self, AppConfig};
 use nixpkgs_notifier::db::Database;
+use nixpkgs_notifier::domain::ItemService;
 use nixpkgs_notifier::github::{self, GitHubClient};
 use nixpkgs_notifier::notifier::DiscordWebhookNotifier;
 use nixpkgs_notifier::poller::Poller;
@@ -35,22 +36,32 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let Cli {
         api_url,
         config,
+        api_key,
+        api_key_file,
         command,
     } = cli;
 
     match command {
-        Commands::Serve(serve_args) => run_serve(serve_args, config).await,
+        Commands::Serve(serve_args) => run_serve(serve_args, config, api_key, api_key_file).await,
         client_cmd @ (Commands::Add { .. }
         | Commands::List { .. }
         | Commands::Remove { .. }
         | Commands::Events { .. }
         | Commands::Poll) => {
-            let resolved_api_url =
-                config::resolve_client_api_url_with_env(api_url, config.as_deref(), |key| {
-                    std::env::var(key).ok()
-                })?;
+            let connection = config::resolve_client_connection(
+                api_url,
+                api_key,
+                api_key_file,
+                config.as_deref(),
+            )?;
             let mut stdout = std::io::stdout();
-            cli::run_client_command(&resolved_api_url, &client_cmd, &mut stdout).await?;
+            cli::run_client_command_with_auth(
+                &connection.api_url,
+                connection.api_key.as_deref(),
+                &client_cmd,
+                &mut stdout,
+            )
+            .await?;
             stdout.flush().context("failed to flush stdout")?;
             Ok(())
         }
@@ -90,15 +101,37 @@ fn resolve_github_api_root() -> anyhow::Result<String> {
     ))
 }
 
-async fn run_serve(serve_args: ServeArgs, global_config: Option<PathBuf>) -> anyhow::Result<()> {
+async fn run_serve(
+    serve_args: ServeArgs,
+    global_config: Option<PathBuf>,
+    api_key: Option<String>,
+    api_key_file: Option<PathBuf>,
+) -> anyhow::Result<()> {
     init_tracing();
-    let app_config = Arc::new(AppConfig::resolve(serve_args.to_overrides(global_config))?);
+    let app_config = Arc::new(AppConfig::resolve(serve_args.to_overrides_with_auth(
+        global_config,
+        api_key,
+        api_key_file,
+    ))?);
     let signals = ShutdownSignals::install()?;
-    let (poller, listener) = prepare_daemon(Arc::clone(&app_config)).await?;
-    serve_daemon(poller, listener, &app_config, signals.wait()).await
+    let (poller, listener, loaded_api_key) = prepare_daemon(Arc::clone(&app_config)).await?;
+    serve_daemon(
+        poller,
+        listener,
+        loaded_api_key,
+        &app_config,
+        signals.wait(),
+    )
+    .await
 }
 
-async fn prepare_daemon(app_config: Arc<AppConfig>) -> anyhow::Result<(Arc<Poller>, TcpListener)> {
+async fn prepare_daemon(
+    app_config: Arc<AppConfig>,
+) -> anyhow::Result<(Arc<Poller>, TcpListener, Option<String>)> {
+    let api_key = app_config
+        .load_api_key()
+        .context("failed to load API key")?;
+
     let db = Database::open(&app_config.db_path).with_context(|| {
         format!(
             "failed to open SQLite database at '{}'",
@@ -127,12 +160,13 @@ async fn prepare_daemon(app_config: Arc<AppConfig>) -> anyhow::Result<(Arc<Polle
         .await
         .with_context(|| format!("failed to bind HTTP listener on '{}'", app_config.listen))?;
 
-    Ok((poller, listener))
+    Ok((poller, listener, api_key))
 }
 
 async fn serve_daemon<F>(
     poller: Arc<Poller>,
     listener: TcpListener,
+    api_key: Option<String>,
     app_config: &AppConfig,
     shutdown_signal: F,
 ) -> anyhow::Result<()>
@@ -150,6 +184,7 @@ where
         default_repo = %app_config.default_repo,
         configured_repos = app_config.repos.len(),
         poll_interval_secs = poll_interval.as_secs(),
+        auth_required = api_key.is_some(),
         "starting nixpkgs-notifier daemon"
     );
 
@@ -169,7 +204,8 @@ where
     let poller_handle =
         tokio::spawn(Arc::clone(&poller).run_until_shutdown(poll_interval, shutdown_rx));
 
-    let router = api::build_router(poller);
+    let router =
+        api::build_router_with_api_key(Arc::clone(&poller) as Arc<dyn ItemService>, api_key);
     let signal_shutdown_tx = shutdown_tx.clone();
     let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
@@ -299,6 +335,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepare_daemon_fails_fast_before_binding_when_api_key_file_is_invalid() {
+        let dir = tempdir().unwrap();
+        let missing_key = dir.path().join("missing-api-key");
+
+        let args = ServeArgs {
+            listen: Some("127.0.0.1:0".to_string()),
+            db_path: Some(dir.path().join("state.db")),
+            poll_interval_secs: Some(60),
+            discord_webhook_url: Some("http://127.0.0.1:9/api/webhooks/1/test".to_string()),
+            ..Default::default()
+        };
+        let app_config = Arc::new(
+            AppConfig::resolve_with_env(
+                args.to_overrides_with_auth(None, None, Some(missing_key)),
+                |_| None,
+            )
+            .unwrap(),
+        );
+
+        let Err(err) = prepare_daemon(app_config).await else {
+            panic!("expected prepare_daemon to fail when api_key_file is missing");
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("failed to load API key"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[tokio::test]
     async fn serve_daemon_exposes_toml_config_and_serves_client_via_config_file() {
         let dir = tempdir().unwrap();
 
@@ -329,14 +395,14 @@ events = ["pr_merged"]
             AppConfig::resolve_with_env(args.to_overrides(Some(daemon_toml)), |_| None).unwrap(),
         );
 
-        let (poller, listener) = prepare_daemon(Arc::clone(&app_config)).await.unwrap();
+        let (poller, listener, api_key) = prepare_daemon(Arc::clone(&app_config)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let api_url = format!("http://{addr}");
 
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let config_for_task = Arc::clone(&app_config);
         let server_task = tokio::spawn(async move {
-            serve_daemon(poller, listener, &config_for_task, async move {
+            serve_daemon(poller, listener, api_key, &config_for_task, async move {
                 let _ = stop_rx.await;
             })
             .await
@@ -370,7 +436,9 @@ events = ["pr_merged"]
 
         run(Cli {
             api_url: None,
-            config: Some(client_toml),
+            config: Some(client_toml.clone()),
+            api_key: None,
+            api_key_file: None,
             command: Commands::List {
                 status: ItemStatusFilter::Active,
                 repo: None,
@@ -381,7 +449,9 @@ events = ["pr_merged"]
 
         run(Cli {
             api_url: Some(api_url.clone()),
-            config: None,
+            config: Some(client_toml),
+            api_key: None,
+            api_key_file: None,
             command: Commands::Poll,
         })
         .await

@@ -72,6 +72,9 @@ let
     // lib.optionalAttrs (cfg.githubToken != null) {
       github_token = cfg.githubToken;
     }
+    // lib.optionalAttrs (cfg.apiKey != null) {
+      api_key = cfg.apiKey;
+    }
     // lib.optionalAttrs (cfg.branches != null) {
       inherit (cfg) branches;
     }
@@ -81,10 +84,54 @@ let
     // lib.optionalAttrs (renderedRepos != { }) {
       repos = renderedRepos;
     };
+
+  deriveLocalApiUrl =
+    listenAddr:
+    let
+      trimmed = lib.strings.trim listenAddr;
+    in
+    if lib.hasPrefix "0.0.0.0:" trimmed then
+      "http://127.0.0.1:${lib.removePrefix "0.0.0.0:" trimmed}"
+    else if lib.hasPrefix "[::]:" trimmed then
+      "http://[::1]:${lib.removePrefix "[::]:" trimmed}"
+    else
+      "http://${trimmed}";
+
+  mkEffectiveClientApiUrl =
+    cfg:
+    if cfg.apiUrl != null then
+      lib.strings.trim cfg.apiUrl
+    else if cfg.enable && cfg.listenAddress != "127.0.0.1:8787" then
+      deriveLocalApiUrl cfg.listenAddress
+    else
+      null;
+
+  mkClientConfigSettings =
+    cfg:
+    lib.filterAttrs (_: value: value != null) {
+      api_url = mkEffectiveClientApiUrl cfg;
+      api_key = cfg.apiKey;
+      api_key_file = cfg.apiKeyFile;
+    };
 in
 {
   options = {
-    enable = lib.mkEnableOption "nixpkgs-notifier service";
+    enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      example = true;
+      description = "Enable the background `nixpkgs-notifier` polling daemon.";
+    };
+
+    installCli = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      example = false;
+      description = ''
+        Install the `nixpkgs-notifier` CLI package into the system or user environment.
+        When `true`, this option also writes configured client endpoint and API key settings.
+      '';
+    };
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -157,6 +204,37 @@ in
         Optional runtime path to a file that contains a GitHub token.
         Set a token to raise the GitHub API rate limit from 60 to 5,000 requests per hour.
         Do not use a path inside /nix/store.
+      '';
+    };
+
+    apiUrl = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "https://notifier.example.com";
+      description = "Optional base HTTP or HTTPS URL of the `nixpkgs-notifier` daemon for CLI client commands.";
+    };
+
+    apiKey = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Optional Bearer API key string.
+        When `enable` is `true`, the daemon requires this key on write and poll routes.
+        When `installCli` is `true`, CLI client commands send this key.
+        Nix stores inline option strings in `/nix/store`.
+        Use `apiKeyFile` for runtime secrets outside `/nix/store`.
+      '';
+    };
+
+    apiKeyFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/run/secrets/nixpkgs-notifier-api-key";
+      description = ''
+        Optional runtime path to a file that contains the Bearer API key.
+        When `enable` is `true`, the daemon reads this file to protect write and poll routes.
+        When `installCli` is `true`, CLI client commands read this file.
+        Do not use a path inside `/nix/store`.
       '';
     };
 
@@ -245,15 +323,28 @@ in
     };
   };
 
+  inherit
+    deriveLocalApiUrl
+    mkEffectiveClientApiUrl
+    mkClientConfigSettings
+    ;
+
   mkGeneratedConfigFile =
     pkgs: cfg:
     (pkgs.formats.toml { }).generate "nixpkgs-notifier.toml" (mkGeneratedConfigSettings cfg);
 
+  mkGeneratedClientConfigFile =
+    pkgs: settings:
+    (pkgs.formats.toml { }).generate "nixpkgs-notifier-client.toml" settings;
+
   mkSharedAssertions = cfg: [
     {
       assertion =
-        cfg.configFile != null || cfg.discordWebhookUrl != null || cfg.discordWebhookUrlFile != null;
-      message = "Set services.nixpkgs-notifier.discordWebhookUrl, discordWebhookUrlFile, or configFile.";
+        !cfg.enable
+        || cfg.configFile != null
+        || cfg.discordWebhookUrl != null
+        || cfg.discordWebhookUrlFile != null;
+      message = "Set services.nixpkgs-notifier.discordWebhookUrl, discordWebhookUrlFile, or configFile when services.nixpkgs-notifier.enable is true.";
     }
     {
       assertion = !(cfg.discordWebhookUrl != null && cfg.discordWebhookUrlFile != null);
@@ -286,6 +377,26 @@ in
     {
       assertion = cfg.githubTokenFile == null || isOutsideNixStore cfg.githubTokenFile;
       message = "services.nixpkgs-notifier.githubTokenFile must point to a runtime file outside ${builtins.storeDir}.";
+    }
+    {
+      assertion = !(cfg.apiKey != null && cfg.apiKeyFile != null);
+      message = "Set either services.nixpkgs-notifier.apiKey or apiKeyFile, not both.";
+    }
+    {
+      assertion = cfg.apiKey == null || isNonEmpty cfg.apiKey;
+      message = "services.nixpkgs-notifier.apiKey must not be empty when set.";
+    }
+    {
+      assertion = cfg.apiKeyFile == null || isNonEmpty cfg.apiKeyFile;
+      message = "services.nixpkgs-notifier.apiKeyFile must not be empty when set.";
+    }
+    {
+      assertion = cfg.apiKeyFile == null || isOutsideNixStore cfg.apiKeyFile;
+      message = "services.nixpkgs-notifier.apiKeyFile must point to a runtime file outside ${builtins.storeDir}.";
+    }
+    {
+      assertion = cfg.apiUrl == null || isNonEmpty cfg.apiUrl;
+      message = "services.nixpkgs-notifier.apiUrl must not be empty when set.";
     }
     {
       assertion = cfg.configFile == null || isNonEmpty (toString cfg.configFile);

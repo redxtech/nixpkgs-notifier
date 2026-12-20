@@ -108,7 +108,9 @@ printf '%s\n' 'https://discord.com/api/webhooks/ID/TOKEN' > ./discord-webhook.tx
 ### global options
 
 - `--api-url <API_URL>`: set the daemon base URL for client commands (env: `NIXPKGS_NOTIFIER_API_URL`, default: `http://127.0.0.1:8787`)
-- `--config <CONFIG>`: set the TOML configuration file path (env: `NIXPKGS_NOTIFIER_CONFIG`, default: `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml` or `~/.config/nixpkgs-notifier/config.toml` when present)
+- `--api-key <API_KEY>`: set the bearer API key for protected write and poll endpoints (env: `NIXPKGS_NOTIFIER_API_KEY`, conflicts with `--api-key-file`)
+- `--api-key-file <API_KEY_FILE>`: read the bearer API key from a file (env: `NIXPKGS_NOTIFIER_API_KEY_FILE`)
+- `--config <CONFIG>`: set the TOML configuration file path (env: `NIXPKGS_NOTIFIER_CONFIG`, default: `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml`, `~/.config/nixpkgs-notifier/config.toml`, or `/etc/nixpkgs-notifier/config.toml` when present)
 - `-h`, `--help`: print help output
 - `-V`, `--version`: print version information
 
@@ -116,7 +118,7 @@ client commands resolve the daemon URL in this order:
 
 1. `--api-url`
 2. `NIXPKGS_NOTIFIER_API_URL`
-3. `api_url` in `--config`, `NIXPKGS_NOTIFIER_CONFIG`, or `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml` (`~/.config/nixpkgs-notifier/config.toml`)
+3. `api_url` in `--config`, `NIXPKGS_NOTIFIER_CONFIG`, `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml` (`~/.config/nixpkgs-notifier/config.toml`), or `/etc/nixpkgs-notifier/config.toml`
 4. `http://<listen>` from `listen` in that TOML file
 5. `http://127.0.0.1:8787`
 
@@ -156,18 +158,19 @@ daemon options resolve in this order:
 
 1. CLI flags on `nixpkgs-notifier serve`
 2. environment variables
-3. TOML configuration file (`--config`, `NIXPKGS_NOTIFIER_CONFIG`, or `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml` when present)
+3. TOML configuration file (`--config`, `NIXPKGS_NOTIFIER_CONFIG`, `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml`, or `/etc/nixpkgs-notifier/config.toml` when present)
 4. built-in defaults
 
 the `watch` list merges entries from the TOML file, `NIXPKGS_NOTIFIER_WATCH`, and `--watch` in order without duplicates. startup seeding logs a warning on invalid or unreachable items and continues starting the daemon.
 
 ### TOML configuration file
 
-when `--config` and `NIXPKGS_NOTIFIER_CONFIG` are unset, the binary loads `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml` (or `~/.config/nixpkgs-notifier/config.toml`) when that file exists. the parser rejects unknown keys in both top-level settings and `[repos."owner/repo"]` tables.
+when `--config` and `NIXPKGS_NOTIFIER_CONFIG` are unset, the binary checks `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml` (`~/.config/nixpkgs-notifier/config.toml`) and then `/etc/nixpkgs-notifier/config.toml`. the parser rejects unknown keys in both top-level settings and `[repos."owner/repo"]` tables.
 
 ```toml
 # Optional client URL override for CLI commands sharing this file
 api_url = "http://127.0.0.1:8787"
+api_key_file = "/run/secrets/nixpkgs-notifier-api-key"
 listen = "127.0.0.1:8787"
 db_path = "/var/lib/nixpkgs-notifier/state.db"
 poll_interval_secs = 300
@@ -193,6 +196,7 @@ events = ["pr_merged", "branch:release-25.05"]
 top-level TOML keys:
 
 - `api_url`: optional daemon HTTP URL for CLI client subcommands
+- `api_key` or `api_key_file`: optional bearer API key enforced by `serve` on write and poll routes and sent by CLI client commands
 - `listen`: bind address for the TCP listener (default: `"127.0.0.1:8787"`)
 - `db_path`: file path for sqlite state (default: `"state.db"`)
 - `poll_interval_secs`: positive integer poll interval in seconds (default: `300`)
@@ -227,8 +231,10 @@ all `serve` flags support the `NIXPKGS_NOTIFIER_*` environment variables listed 
 
 | variable | default | description |
 | --- | --- | --- |
-| `NIXPKGS_NOTIFIER_CONFIG` | `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml` | path to the TOML configuration file (falls back to `~/.config/nixpkgs-notifier/config.toml` when present) |
+| `NIXPKGS_NOTIFIER_CONFIG` | `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml` | path to the TOML configuration file (falls back to `~/.config/nixpkgs-notifier/config.toml` and `/etc/nixpkgs-notifier/config.toml`) |
 | `NIXPKGS_NOTIFIER_API_URL` | `http://127.0.0.1:8787` | daemon base URL for CLI client subcommands |
+| `NIXPKGS_NOTIFIER_API_KEY` | none | bearer API key string for daemon auth and CLI client requests |
+| `NIXPKGS_NOTIFIER_API_KEY_FILE` | none | path to a file containing the bearer API key |
 | `NIXPKGS_NOTIFIER_GITHUB_API_URL` | `https://api.github.com` | override the github REST API root URL |
 | `NIXPKGS_NOTIFIER_GITHUB_API_BASE` | none | fallback github REST API root URL when `NIXPKGS_NOTIFIER_GITHUB_API_URL` is unset |
 | `RUST_LOG` | `info` | `tracing` log filter for `nixpkgs-notifier serve` |
@@ -239,7 +245,8 @@ the daemon embeds all frontend assets in the binary and serves the dashboard at 
 
 dashboard capabilities:
 
-- header displays the active `default_repo`, a repository and branch rule summary chip, daemon health, and a `Poll Now` button
+- header displays the active `default_repo`, a repository and branch rule summary chip, daemon health, an `API Key` button when auth is active, and a `Poll Now` button
+- read-only browsing loads without an API key prompt, while `Watch`, `Remove`, and `Poll Now` prompt lazily when the server requires a key and store it in browser `localStorage`
 - watch form registers pull requests or issues using bare numbers, `#number`, `owner/repo#number`, or github URLs
 - status tabs filter watched items by `Active`, `Completed`, or `All` with live counts and arrow-key navigation
 - instant search filters items by repository, item number, title, base branch, merge commit SHA, or target branch
@@ -251,20 +258,20 @@ dashboard capabilities:
 
 ## HTTP API
 
-the daemon serves a JSON API under `/api/v1` on the same listener as the web dashboard. failed requests return JSON `{"error": "<message>"}` with HTTP `400`, `404`, `502`, or `500`.
+the daemon serves a JSON API under `/api/v1` on the same listener as the web dashboard. when you configure an API key, `POST /api/v1/items`, `DELETE /api/v1/items/*`, and `POST /api/v1/poll` require `Authorization: Bearer <key>` and return HTTP `401` when missing or invalid. failed requests return JSON `{"error": "<message>"}` with HTTP `400`, `401`, `404`, `502`, or `500`.
 
 ### endpoints
 
 | method | path | status | description |
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/health` | `200` | return `{"status": "ok"}` |
-| `GET` | `/api/v1/config` | `200` | return `default_repo`, `default_rule`, and configured `repos` without secrets |
-| `POST` | `/api/v1/items` | `201`, `200` | accept `{"input": "<item>"}` and return `WatchedItemSummary` (`201` new, `200` existing) |
+| `GET` | `/api/v1/config` | `200` | return `default_repo`, `default_rule`, `repos`, and `auth_required` without secrets |
+| `POST` | `/api/v1/items` | `201`, `200`, `401` | accept `{"input": "<item>"}` and return `WatchedItemSummary` (`201` new, `200` existing) |
 | `GET` | `/api/v1/items` | `200` | list `WatchedItemSummary` items, supporting `status` (`active`, `completed`, `all`) and `repo` (`owner/repo`) |
-| `DELETE` | `/api/v1/items/{number}` | `204`, `404` | remove item `{number}` in `default_repo` |
-| `DELETE` | `/api/v1/items/{owner}/{repo}/{number}` | `204`, `404` | remove item `{number}` in `{owner}/{repo}` |
+| `DELETE` | `/api/v1/items/{number}` | `204`, `401`, `404` | remove item `{number}` in `default_repo` |
+| `DELETE` | `/api/v1/items/{owner}/{repo}/{number}` | `204`, `401`, `404` | remove item `{number}` in `{owner}/{repo}` |
 | `GET` | `/api/v1/events` | `200` | list `EventLogEntry` objects newest first, supporting `limit` (default `50`, clamped to `1..500`) |
-| `POST` | `/api/v1/poll` | `200` | run a poll cycle and outbox flush and return `PollCycleReport` (`items_checked`, `milestones_recorded`, `notifications_sent`, `notifications_retried`) |
+| `POST` | `/api/v1/poll` | `200`, `401` | run a poll cycle and outbox flush and return `PollCycleReport` (`items_checked`, `milestones_recorded`, `notifications_sent`, `notifications_retried`) |
 
 ### API examples
 
@@ -285,7 +292,7 @@ curl -i -X DELETE http://127.0.0.1:8787/api/v1/items/nix-community/home-manager/
 
 ## nixos and home manager modules
 
-`flake.nix` exports `nixosModules.default` (`nixosModules.nixpkgs-notifier`) and `homeManagerModules.default` (`homeManagerModules.nixpkgs-notifier`). both modules configure `services.nixpkgs-notifier`, install the CLI binary, and set `NIXPKGS_NOTIFIER_API_URL` when `listenAddress` differs from `127.0.0.1:8787`.
+`flake.nix` exports `nixosModules.default` (`nixosModules.nixpkgs-notifier`) and `homeManagerModules.default` (`homeManagerModules.nixpkgs-notifier`). both modules install the CLI binary by default (`installCli = true`), configure client endpoint and API key settings, and gate the running systemd daemon behind `enable = true`.
 
 ### nixos example
 
@@ -303,7 +310,9 @@ the nixos module runs a hardened systemd service with `DynamicUser = true`, `Sta
           services.nixpkgs-notifier = {
             enable = true;
             listenAddress = "127.0.0.1:8787";
+            openFirewall = false;
             pollInterval = 300;
+            apiKeyFile = "/run/secrets/nixpkgs-notifier-api-key";
             discordWebhookUrlFile = "/run/secrets/nixpkgs-notifier-discord-webhook";
             githubTokenFile = "/run/secrets/nixpkgs-notifier-github-token";
             defaultRepo = "NixOS/nixpkgs";
@@ -324,16 +333,31 @@ the nixos module runs a hardened systemd service with `DynamicUser = true`, `Sta
 
 ### home manager example
 
-the home manager module creates `systemd.user.services.nixpkgs-notifier` and stores sqlite state at `${config.xdg.stateHome}/nixpkgs-notifier/state.db`.
+the home manager module creates `systemd.user.services.nixpkgs-notifier` when `enable = true` and stores sqlite state at `${config.xdg.stateHome}/nixpkgs-notifier/state.db`.
 
 ```nix
 {
   imports = [ inputs.nixpkgs-notifier.homeManagerModules.default ];
   services.nixpkgs-notifier = {
     enable = true;
+    apiKeyFile = "/run/user/1000/secrets/nixpkgs-notifier-api-key";
     discordWebhookUrlFile = "/run/user/1000/secrets/discord-webhook";
     githubTokenFile = "/run/user/1000/secrets/github-token";
     watch = [ "#351234" ];
+  };
+}
+```
+
+### remote CLI client example
+
+leave `enable = false` (the default) on client machines to install the CLI binary without starting a local daemon, and point it at your remote server:
+
+```nix
+{
+  imports = [ inputs.nixpkgs-notifier.homeManagerModules.default ];
+  services.nixpkgs-notifier = {
+    apiUrl = "https://notifier.example.com";
+    apiKeyFile = "/run/secrets/nixpkgs-notifier-api-key";
   };
 }
 ```
@@ -342,10 +366,15 @@ the home manager module creates `systemd.user.services.nixpkgs-notifier` and sto
 
 | option | type | default | description |
 | --- | --- | --- | --- |
-| `enable` | `bool` | `false` | enable the `nixpkgs-notifier` service and install the CLI binary |
+| `enable` | `bool` | `false` | enable the background `nixpkgs-notifier` systemd daemon |
+| `installCli` | `bool` | `true` | install the CLI binary and write configured client endpoint and API key settings |
 | `package` | `package` | `packages.${system}.default` | package to install and run |
+| `apiUrl` | `null` or `string` | `null` | daemon HTTP(S) base URL for CLI client commands |
+| `apiKey` | `null` or `string` | `null` | inline bearer API key stored in `/nix/store` for daemon auth and CLI commands |
+| `apiKeyFile` | `null` or `string` | `null` | runtime bearer API key file path outside `/nix/store` for daemon auth and CLI commands |
 | `configFile` | `null`, `path`, or `string` | `null` | existing TOML file path (`null` generates a TOML file from module options) |
 | `listenAddress` | `string` | `"127.0.0.1:8787"` | HTTP listener socket address |
+| `openFirewall` | `bool` | `false` | open the TCP port from `listenAddress` in `networking.firewall` when `enable = true` (nixos only) |
 | `pollInterval` | `positive int` | `300` | seconds between github poll cycles |
 | `discordWebhookUrl` | `null` or `string` | `null` | inline discord webhook URL stored in `/nix/store` |
 | `discordWebhookUrlFile` | `null` or `string` | `null` | runtime secret file path outside `/nix/store` |
@@ -360,9 +389,9 @@ the home manager module creates `systemd.user.services.nixpkgs-notifier` and sto
 
 module evaluation assertions enforce secret and repository rules:
 
-- you must set `discordWebhookUrl`, `discordWebhookUrlFile`, or `configFile`.
-- you cannot set both an inline secret option and its `*File` counterpart at the same time.
-- `discordWebhookUrlFile` and `githubTokenFile` must point outside `/nix/store`.
+- when `enable = true`, you must set `discordWebhookUrl`, `discordWebhookUrlFile`, or `configFile`.
+- you cannot set both an inline secret option (`discordWebhookUrl`, `githubToken`, `apiKey`) and its `*File` counterpart at the same time.
+- `discordWebhookUrlFile`, `githubTokenFile`, and `apiKeyFile` must point outside `/nix/store`.
 - `defaultRepo` and `repos.<name>` keys must use non-empty `owner/repo` format.
 
 ## docker container

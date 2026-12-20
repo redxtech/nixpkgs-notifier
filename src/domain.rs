@@ -509,6 +509,8 @@ pub struct PublicConfigResponse {
     pub default_repo: String,
     pub default_rule: PublicRepoRule,
     pub repos: BTreeMap<String, PublicRepoRule>,
+    #[serde(default)]
+    pub auth_required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -654,5 +656,27 @@ mod tests {
             DeliveryStatus::from_str("skipped_disabled").unwrap(),
             DeliveryStatus::SkippedDisabled
         );
+    }
+
+    #[test]
+    fn public_config_response_defaults_auth_required_to_false_when_omitted() {
+        let legacy_json = r#"{
+            "default_repo": "NixOS/nixpkgs",
+            "default_rule": {
+                "branches": ["nixpkgs-unstable"],
+                "base_branches": ["master"],
+                "events": ["pr_merged"]
+            },
+            "repos": {}
+        }"#;
+        let decoded: PublicConfigResponse = serde_json::from_str(legacy_json).unwrap();
+        assert!(!decoded.auth_required);
+
+        let with_auth = PublicConfigResponse {
+            auth_required: true,
+            ..decoded
+        };
+        let serialized = serde_json::to_value(&with_auth).unwrap();
+        assert_eq!(serialized["auth_required"], serde_json::json!(true));
     }
 }

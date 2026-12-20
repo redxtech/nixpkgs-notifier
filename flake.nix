@@ -151,6 +151,10 @@
                 type = lib.types.listOf lib.types.unspecified;
                 default = [ ];
               };
+              xdg.configFile = lib.mkOption {
+                type = lib.types.attrsOf lib.types.anything;
+                default = { };
+              };
               xdg.stateHome = lib.mkOption {
                 type = lib.types.str;
                 default = "/home/alice/.local/state";
@@ -170,155 +174,256 @@
             };
           };
 
-          hmEval = lib.evalModules {
-            modules = [
-              hmStubModule
-              hmModule
-              {
-                _module.args = { inherit pkgs; };
-                services.nixpkgs-notifier = {
-                  enable = true;
-                  listenAddress = "127.0.0.1:9123";
-                  pollInterval = 180;
-                  discordWebhookUrl = "https://discord.com/api/webhooks/123456/example";
-                  githubToken = "ghp_example";
-                  defaultRepo = "NixOS/nixpkgs";
-                  branches = [
-                    "nixpkgs-unstable"
-                    "nixos-unstable"
-                  ];
-                  baseBranches = [
-                    "master"
-                    "staging"
-                    "staging-next"
-                  ];
-                  events = [
-                    "branch:nixos-unstable"
-                    "pr_closed"
-                    "issue_closed"
-                  ];
-                  repos."nix-community/home-manager" = {
-                    branches = [ "release-25.05" ];
-                    baseBranches = [ "master" ];
-                    events = [
-                      "pr_merged"
-                      "pr_branch"
-                    ];
-                  };
-                  watch = [
-                    351234
-                    "#351235"
-                    "nix-community/home-manager#5432"
-                  ];
-                };
-              }
+          evalHm = serviceCfg:
+            lib.evalModules {
+              modules = [
+                hmStubModule
+                hmModule
+                {
+                  _module.args = { inherit pkgs; };
+                  services.nixpkgs-notifier = serviceCfg;
+                }
+              ];
+            };
+
+          hmEval = evalHm {
+            enable = true;
+            listenAddress = "127.0.0.1:9123";
+            pollInterval = 180;
+            discordWebhookUrl = "https://discord.com/api/webhooks/123456/example";
+            githubToken = "ghp_example";
+            apiKeyFile = "/run/secrets/api-key";
+            defaultRepo = "NixOS/nixpkgs";
+            branches = [
+              "nixpkgs-unstable"
+              "nixos-unstable"
+            ];
+            baseBranches = [
+              "master"
+              "staging"
+              "staging-next"
+            ];
+            events = [
+              "branch:nixos-unstable"
+              "pr_closed"
+              "issue_closed"
+            ];
+            repos."nix-community/home-manager" = {
+              branches = [ "release-25.05" ];
+              baseBranches = [ "master" ];
+              events = [
+                "pr_merged"
+                "pr_branch"
+              ];
+            };
+            watch = [
+              351234
+              "#351235"
+              "nix-community/home-manager#5432"
             ];
           };
 
           hmAssertionsOk = lib.all (a: a.assertion) hmEval.config.assertions;
           hmUnitExists = hmEval.config.systemd.user.services ? nixpkgs-notifier;
-          hmEnvOk = hmEval.config.home.sessionVariables.NIXPKGS_NOTIFIER_API_URL == "http://127.0.0.1:9123";
+          hmPkgInstalled = builtins.elem pkg hmEval.config.home.packages;
+          hmEnvOk =
+            hmEval.config.home.sessionVariables.NIXPKGS_NOTIFIER_API_URL == "http://127.0.0.1:9123"
+            && hmEval.config.home.sessionVariables.NIXPKGS_NOTIFIER_API_KEY_FILE == "/run/secrets/api-key";
+          hmClientConfigExists = hmEval.config.xdg.configFile ? "nixpkgs-notifier/config.toml";
 
-          hmStoreRejectEval = lib.evalModules {
-            modules = [
-              hmStubModule
-              hmModule
-              {
-                _module.args = { inherit pkgs; };
-                services.nixpkgs-notifier = {
-                  enable = true;
-                  discordWebhookUrlFile = "${builtins.storeDir}/fake-secret";
-                };
-              }
-            ];
+          hmClientEval = evalHm {
+            apiUrl = "https://notifier.example.com";
+            apiKeyFile = "/run/secrets/client-key";
+          };
+          hmClientOk =
+            lib.all (a: a.assertion) hmClientEval.config.assertions
+            && builtins.elem pkg hmClientEval.config.home.packages
+            && !(hmClientEval.config.systemd.user.services ? nixpkgs-notifier)
+            && hmClientEval.config.home.sessionVariables.NIXPKGS_NOTIFIER_API_URL == "https://notifier.example.com"
+            && hmClientEval.config.home.sessionVariables.NIXPKGS_NOTIFIER_API_KEY_FILE == "/run/secrets/client-key"
+            && hmClientEval.config.xdg.configFile ? "nixpkgs-notifier/config.toml";
+
+          hmOptOutEval = evalHm {
+            enable = false;
+            installCli = false;
+          };
+          hmOptOutOk =
+            lib.all (a: a.assertion) hmOptOutEval.config.assertions
+            && !(builtins.elem pkg hmOptOutEval.config.home.packages)
+            && !(hmOptOutEval.config.systemd.user.services ? nixpkgs-notifier)
+            && !(hmOptOutEval.config.xdg.configFile ? "nixpkgs-notifier/config.toml");
+
+          hmIpv6InlineKeyEval = evalHm {
+            enable = true;
+            listenAddress = "[::]:9123";
+            discordWebhookUrl = "https://discord.com/api/webhooks/123456/example";
+            apiKey = "inline-secret";
+          };
+          hmIpv6InlineKeyOk =
+            lib.all (a: a.assertion) hmIpv6InlineKeyEval.config.assertions
+            && hmIpv6InlineKeyEval.config.home.sessionVariables.NIXPKGS_NOTIFIER_API_URL == "http://[::1]:9123"
+            && !(hmIpv6InlineKeyEval.config.home.sessionVariables ? NIXPKGS_NOTIFIER_API_KEY)
+            && !(hmIpv6InlineKeyEval.config.home.sessionVariables ? NIXPKGS_NOTIFIER_API_KEY_FILE)
+            && hmIpv6InlineKeyEval.config.xdg.configFile ? "nixpkgs-notifier/config.toml";
+
+          hmStoreRejectEval = evalHm {
+            enable = true;
+            discordWebhookUrlFile = "${builtins.storeDir}/fake-secret";
           };
           hmRejectsStoreSecret = !(lib.all (a: a.assertion) hmStoreRejectEval.config.assertions);
 
-          hmBadRepoEval = lib.evalModules {
-            modules = [
-              hmStubModule
-              hmModule
-              {
-                _module.args = { inherit pkgs; };
-                services.nixpkgs-notifier = {
-                  enable = true;
-                  discordWebhookUrlFile = "/run/user/1000/secrets/discord-webhook";
-                  defaultRepo = "invalid-repo";
-                };
-              }
-            ];
+          hmBadRepoEval = evalHm {
+            enable = true;
+            discordWebhookUrlFile = "/run/user/1000/secrets/discord-webhook";
+            defaultRepo = "invalid-repo";
           };
           hmRejectsBadRepo = !(lib.all (a: a.assertion) hmBadRepoEval.config.assertions);
+
+          hmApiKeyStoreRejectEval = evalHm {
+            apiKeyFile = "${builtins.storeDir}/fake-api-key";
+          };
+          hmRejectsStoreApiKey = !(lib.all (a: a.assertion) hmApiKeyStoreRejectEval.config.assertions);
+
+          hmBothApiKeysRejectEval = evalHm {
+            apiKey = "inline-key";
+            apiKeyFile = "/run/secrets/api-key";
+          };
+          hmRejectsBothApiKeys = !(lib.all (a: a.assertion) hmBothApiKeysRejectEval.config.assertions);
+
+          hmMissingWebhookRejectEval = evalHm {
+            enable = true;
+          };
+          hmRejectsMissingWebhook = !(lib.all (a: a.assertion) hmMissingWebhookRejectEval.config.assertions);
 
           hmCheck =
             assert hmAssertionsOk;
             assert hmUnitExists;
+            assert hmPkgInstalled;
             assert hmEnvOk;
+            assert hmClientConfigExists;
+            assert hmClientOk;
+            assert hmOptOutOk;
+            assert hmIpv6InlineKeyOk;
             assert hmRejectsStoreSecret;
             assert hmRejectsBadRepo;
+            assert hmRejectsStoreApiKey;
+            assert hmRejectsBothApiKeys;
+            assert hmRejectsMissingWebhook;
             pkgs.runCommand "hm-module-eval-check" { } ''
               grep -q -- '--config' ${hmEval.config.systemd.user.services.nixpkgs-notifier.Service.ExecStart}
+              grep -q -- '--api-key-file /run/secrets/api-key' ${hmEval.config.systemd.user.services.nixpkgs-notifier.Service.ExecStart}
               echo "${hmEval.config.systemd.user.services.nixpkgs-notifier.Service.ExecStart}" > "$out"
             '';
 
           linuxChecks = lib.optionalAttrs (builtins.elem system linuxSystems) (
             let
-              nixosEval = nixpkgs.lib.nixosSystem {
-                inherit system;
-                modules = [
-                  nixosModule
-                  {
-                    boot.isContainer = true;
-                    system.stateVersion = "25.05";
-                    services.nixpkgs-notifier = {
-                      enable = true;
-                      listenAddress = "127.0.0.1:9123";
-                      pollInterval = 180;
-                      discordWebhookUrlFile = "/run/secrets/discord-webhook";
-                      githubTokenFile = "/run/secrets/github-token";
-                      defaultRepo = "NixOS/nixpkgs";
-                      branches = [
-                        "nixpkgs-unstable"
-                        "nixos-unstable"
-                      ];
-                      baseBranches = [
-                        "master"
-                        "staging"
-                        "staging-next"
-                      ];
-                      events = [
-                        "pr_merged"
-                        "branch:nixos-unstable"
-                        "pr_closed"
-                        "issue_closed"
-                      ];
-                      repos."nix-community/home-manager" = {
-                        branches = [ "release-25.05" ];
-                        baseBranches = [ "master" ];
-                        events = [
-                          "pr_merged"
-                          "pr_branch"
-                        ];
-                      };
-                      watch = [
-                        351234
-                        "nix-community/home-manager#5432"
-                        "https://github.com/NixOS/nixpkgs/pull/351236"
-                      ];
-                    };
-                  }
+              evalNixos = serviceCfg:
+                nixpkgs.lib.nixosSystem {
+                  inherit system;
+                  modules = [
+                    nixosModule
+                    {
+                      boot.isContainer = true;
+                      system.stateVersion = "25.05";
+                      services.nixpkgs-notifier = serviceCfg;
+                    }
+                  ];
+                };
+
+              nixosEval = evalNixos {
+                enable = true;
+                openFirewall = true;
+                listenAddress = "0.0.0.0:9123";
+                pollInterval = 180;
+                discordWebhookUrlFile = "/run/secrets/discord-webhook";
+                githubTokenFile = "/run/secrets/github-token";
+                apiKeyFile = "/run/secrets/api-key";
+                defaultRepo = "NixOS/nixpkgs";
+                branches = [
+                  "nixpkgs-unstable"
+                  "nixos-unstable"
+                ];
+                baseBranches = [
+                  "master"
+                  "staging"
+                  "staging-next"
+                ];
+                events = [
+                  "pr_merged"
+                  "branch:nixos-unstable"
+                  "pr_closed"
+                  "issue_closed"
+                ];
+                repos."nix-community/home-manager" = {
+                  branches = [ "release-25.05" ];
+                  baseBranches = [ "master" ];
+                  events = [
+                    "pr_merged"
+                    "pr_branch"
+                  ];
+                };
+                watch = [
+                  351234
+                  "nix-community/home-manager#5432"
+                  "https://github.com/NixOS/nixpkgs/pull/351236"
                 ];
               };
               svc = nixosEval.config.systemd.services.nixpkgs-notifier;
+
+              nixosClientEval = evalNixos {
+                apiUrl = "https://notifier.example.com";
+                apiKeyFile = "/run/secrets/client-key";
+              };
+
+              nixosOptOutEval = evalNixos {
+                enable = false;
+                installCli = false;
+              };
+
+              nixosApiKeyStoreRejectEval = evalNixos {
+                apiKeyFile = "${builtins.storeDir}/fake-api-key";
+              };
+
+              nixosBothApiKeysRejectEval = evalNixos {
+                apiKey = "inline-key";
+                apiKeyFile = "/run/secrets/api-key";
+              };
+
+              nixosBadFirewallPortRejectEval = evalNixos {
+                enable = true;
+                openFirewall = true;
+                listenAddress = "127.0.0.1";
+                discordWebhookUrlFile = "/run/secrets/discord-webhook";
+              };
             in
             {
               docker-image = self.packages.${system}.dockerImage;
               nixos-module-eval =
                 assert lib.all (a: a.assertion) nixosEval.config.assertions;
+                assert nixosEval.config.systemd.services ? nixpkgs-notifier;
                 assert svc.serviceConfig.DynamicUser == true;
                 assert svc.serviceConfig.StateDirectory == "nixpkgs-notifier";
-                assert nixosEval.config.environment.variables.NIXPKGS_NOTIFIER_API_URL == "http://127.0.0.1:9123";
+                assert builtins.elem "api-key:/run/secrets/api-key" svc.serviceConfig.LoadCredential;
                 assert lib.hasInfix "--config" svc.script;
+                assert lib.hasInfix ''--api-key-file "$CREDENTIALS_DIRECTORY/api-key"'' svc.script;
+                assert builtins.elem 9123 nixosEval.config.networking.firewall.allowedTCPPorts;
+                assert builtins.elem pkg nixosEval.config.environment.systemPackages;
+                assert nixosEval.config.environment.variables.NIXPKGS_NOTIFIER_API_URL == "http://127.0.0.1:9123";
+                assert nixosEval.config.environment.variables.NIXPKGS_NOTIFIER_API_KEY_FILE == "/run/secrets/api-key";
+                assert nixosEval.config.environment.etc ? "nixpkgs-notifier/config.toml";
+                assert lib.all (a: a.assertion) nixosClientEval.config.assertions;
+                assert builtins.elem pkg nixosClientEval.config.environment.systemPackages;
+                assert !(nixosClientEval.config.systemd.services ? nixpkgs-notifier);
+                assert nixosClientEval.config.environment.variables.NIXPKGS_NOTIFIER_API_URL == "https://notifier.example.com";
+                assert nixosClientEval.config.environment.variables.NIXPKGS_NOTIFIER_API_KEY_FILE == "/run/secrets/client-key";
+                assert nixosClientEval.config.environment.etc ? "nixpkgs-notifier/config.toml";
+                assert lib.all (a: a.assertion) nixosOptOutEval.config.assertions;
+                assert !(builtins.elem pkg nixosOptOutEval.config.environment.systemPackages);
+                assert !(nixosOptOutEval.config.systemd.services ? nixpkgs-notifier);
+                assert !(nixosOptOutEval.config.environment.etc ? "nixpkgs-notifier/config.toml");
+                assert !(lib.all (a: a.assertion) nixosApiKeyStoreRejectEval.config.assertions);
+                assert !(lib.all (a: a.assertion) nixosBothApiKeysRejectEval.config.assertions);
+                assert !(lib.all (a: a.assertion) nixosBadFirewallPortRejectEval.config.assertions);
                 pkgs.runCommand "nixos-module-eval-check" { } ''
                   printf '%s\n' ${lib.escapeShellArg svc.script} > "$out"
                 '';
