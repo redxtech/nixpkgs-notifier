@@ -14,7 +14,7 @@ When started without custom repository, branch, or event configuration, the daem
 - **THEN** the effective configuration uses `default_repo = "NixOS/nixpkgs"`, `branches = ["nixpkgs-unstable", "nixos-unstable"]`, `base_branches = ["master", "staging", "staging-next"]`, and notifies on all four milestone categories
 
 ### Requirement: Merge TOML config file, environment variables, and CLI flags by precedence
-The daemon SHALL load configuration with precedence `CLI flags > environment variables > TOML config file > built-in defaults` when `--config` or `NIXPKGS_NOTIFIER_CONFIG` specifies a TOML file.
+The daemon and CLI client SHALL load configuration with precedence `CLI flags > environment variables > TOML config file > built-in defaults`, resolving the TOML file from `--config`, `NIXPKGS_NOTIFIER_CONFIG`, or `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml` (`$HOME/.config/nixpkgs-notifier/config.toml` when `XDG_CONFIG_HOME` is unset or relative) when that file exists.
 
 #### Scenario: CLI flag overrides environment variable and TOML file
 - **WHEN** a TOML file sets `default_repo = "org/one"`, `NIXPKGS_NOTIFIER_DEFAULT_REPO` sets `"org/two"`, and the CLI passes `--default-repo org/three`
@@ -23,6 +23,10 @@ The daemon SHALL load configuration with precedence `CLI flags > environment var
 #### Scenario: Environment variable overrides TOML file
 - **WHEN** a TOML file sets `poll_interval_secs = 600` and `NIXPKGS_NOTIFIER_POLL_INTERVAL_SECS=120` is set without `--poll-interval-secs`
 - **THEN** the daemon resolves `poll_interval_secs` to `120`
+
+#### Scenario: XDG default config file loads automatically when present
+- **WHEN** `--config` and `NIXPKGS_NOTIFIER_CONFIG` are unset and `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml` (or `$HOME/.config/nixpkgs-notifier/config.toml`) exists
+- **THEN** the daemon and CLI client load settings from that TOML file without requiring an explicit path flag
 
 ### Requirement: Configure per-repository branch pipelines and event filters
 The configuration SHALL allow defining per-repository rules (`branches`, `base_branches`, and `events`) under `[repos."owner/name"]` in TOML (and matching Nix options), while falling back to no downstream branches (`branches = []`) and global `events` for unconfigured non-default repositories.

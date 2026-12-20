@@ -108,7 +108,7 @@ printf '%s\n' 'https://discord.com/api/webhooks/ID/TOKEN' > ./discord-webhook.tx
 ### global options
 
 - `--api-url <API_URL>`: set the daemon base URL for client commands (env: `NIXPKGS_NOTIFIER_API_URL`, default: `http://127.0.0.1:8787`)
-- `--config <CONFIG>`: set the TOML configuration file path (env: `NIXPKGS_NOTIFIER_CONFIG`)
+- `--config <CONFIG>`: set the TOML configuration file path (env: `NIXPKGS_NOTIFIER_CONFIG`, default: `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml` or `~/.config/nixpkgs-notifier/config.toml` when present)
 - `-h`, `--help`: print help output
 - `-V`, `--version`: print version information
 
@@ -116,8 +116,8 @@ client commands resolve the daemon URL in this order:
 
 1. `--api-url`
 2. `NIXPKGS_NOTIFIER_API_URL`
-3. `api_url` in `--config` or `NIXPKGS_NOTIFIER_CONFIG`
-4. `http://<listen>` from `listen` in `--config` or `NIXPKGS_NOTIFIER_CONFIG`
+3. `api_url` in `--config`, `NIXPKGS_NOTIFIER_CONFIG`, or `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml` (`~/.config/nixpkgs-notifier/config.toml`)
+4. `http://<listen>` from `listen` in that TOML file
 5. `http://127.0.0.1:8787`
 
 ### subcommands
@@ -156,14 +156,14 @@ daemon options resolve in this order:
 
 1. CLI flags on `nixpkgs-notifier serve`
 2. environment variables
-3. TOML configuration file (`--config` or `NIXPKGS_NOTIFIER_CONFIG`)
+3. TOML configuration file (`--config`, `NIXPKGS_NOTIFIER_CONFIG`, or `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml` when present)
 4. built-in defaults
 
 the `watch` list merges entries from the TOML file, `NIXPKGS_NOTIFIER_WATCH`, and `--watch` in order without duplicates. startup seeding logs a warning on invalid or unreachable items and continues starting the daemon.
 
 ### TOML configuration file
 
-the parser rejects unknown keys in both top-level settings and `[repos."owner/repo"]` tables.
+when `--config` and `NIXPKGS_NOTIFIER_CONFIG` are unset, the binary loads `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml` (or `~/.config/nixpkgs-notifier/config.toml`) when that file exists. the parser rejects unknown keys in both top-level settings and `[repos."owner/repo"]` tables.
 
 ```toml
 # Optional client URL override for CLI commands sharing this file
@@ -227,7 +227,7 @@ all `serve` flags support the `NIXPKGS_NOTIFIER_*` environment variables listed 
 
 | variable | default | description |
 | --- | --- | --- |
-| `NIXPKGS_NOTIFIER_CONFIG` | none | path to the TOML configuration file (shared by `serve` and client commands) |
+| `NIXPKGS_NOTIFIER_CONFIG` | `$XDG_CONFIG_HOME/nixpkgs-notifier/config.toml` | path to the TOML configuration file (falls back to `~/.config/nixpkgs-notifier/config.toml` when present) |
 | `NIXPKGS_NOTIFIER_API_URL` | `http://127.0.0.1:8787` | daemon base URL for CLI client subcommands |
 | `NIXPKGS_NOTIFIER_GITHUB_API_URL` | `https://api.github.com` | override the github REST API root URL |
 | `NIXPKGS_NOTIFIER_GITHUB_API_BASE` | none | fallback github REST API root URL when `NIXPKGS_NOTIFIER_GITHUB_API_URL` is unset |

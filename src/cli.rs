@@ -22,7 +22,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub api_url: Option<String>,
 
-    /// Path to a TOML configuration file [env: NIXPKGS_NOTIFIER_CONFIG].
+    /// Path to a TOML configuration file [env: NIXPKGS_NOTIFIER_CONFIG] [default: $XDG_CONFIG_HOME/nixpkgs-notifier/config.toml].
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 

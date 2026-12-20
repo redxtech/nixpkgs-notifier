@@ -375,6 +375,60 @@ where
         .filter(|v| !v.is_empty())
 }
 
+pub fn default_config_path_with_env<F>(env_fn: &F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let base = non_empty_env(env_fn, "XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            non_empty_env(env_fn, "HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".config"))
+        })?;
+    Some(base.join("nixpkgs-notifier").join("config.toml"))
+}
+
+fn load_config_with_env<F>(
+    cli_config_file: Option<&Path>,
+    env_fn: &F,
+) -> Result<Option<FileConfig>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(explicit_path) = cli_config_file
+        .map(Path::to_path_buf)
+        .or_else(|| non_empty_env(env_fn, "NIXPKGS_NOTIFIER_CONFIG").map(PathBuf::from))
+    {
+        return FileConfig::load_from_path(&explicit_path).map(Some);
+    }
+
+    if let Some(default_path) = default_config_path_with_env(env_fn) {
+        match fs::read_to_string(&default_path) {
+            Ok(raw) => {
+                let parsed = toml::from_str(&raw).map_err(|source| ConfigError::ParseToml {
+                    path: default_path,
+                    source,
+                })?;
+                return Ok(Some(parsed));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(source) => {
+                return Err(ConfigError::ReadFile {
+                    path: default_path,
+                    source,
+                });
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 impl AppConfig {
     pub fn default_nixpkgs(discord_webhook_url_file: PathBuf) -> Self {
         let default_rule = RepoRule::nixpkgs_default();
@@ -462,14 +516,8 @@ impl AppConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let config_path = cli
-            .config_file
-            .or_else(|| non_empty_env(&env_fn, "NIXPKGS_NOTIFIER_CONFIG").map(PathBuf::from));
-
-        let file_cfg = match config_path {
-            Some(ref path) => FileConfig::load_from_path(path)?,
-            None => FileConfig::default(),
-        };
+        let file_cfg =
+            load_config_with_env(cli.config_file.as_deref(), &env_fn)?.unwrap_or_default();
 
         let listen = cli
             .listen
@@ -770,11 +818,7 @@ where
     if let Some(url) = non_empty_env(&env_fn, "NIXPKGS_NOTIFIER_API_URL") {
         return Ok(url);
     }
-    let config_path = cli_config_file
-        .map(Path::to_path_buf)
-        .or_else(|| non_empty_env(&env_fn, "NIXPKGS_NOTIFIER_CONFIG").map(PathBuf::from));
-    if let Some(path) = config_path {
-        let file_cfg = FileConfig::load_from_path(&path)?;
+    if let Some(file_cfg) = load_config_with_env(cli_config_file, &env_fn)? {
         if let Some(url) = file_cfg
             .api_url
             .map(|s| s.trim().to_string())
@@ -797,7 +841,7 @@ where
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use tempfile::NamedTempFile;
+    use tempfile::{NamedTempFile, TempDir};
 
     #[test]
     fn zero_config_defaults_to_nixpkgs_and_all_events() {
@@ -976,5 +1020,113 @@ github_token = "ghp_from_toml"
             ..Default::default()
         };
         assert!(AppConfig::resolve_with_env(cli, |_| None).is_err());
+    }
+
+    #[test]
+    fn discovers_xdg_config_home_and_home_fallback_for_daemon_and_client() {
+        let xdg_dir = TempDir::new().unwrap();
+        let xdg_cfg_dir = xdg_dir.path().join("nixpkgs-notifier");
+        fs::create_dir_all(&xdg_cfg_dir).unwrap();
+        fs::write(
+            xdg_cfg_dir.join("config.toml"),
+            r#"
+api_url = "http://bastion:8787"
+listen = "127.0.0.1:9191"
+discord_webhook_url = "https://discord.com/api/webhooks/1/xdg"
+default_repo = "nix-community/home-manager"
+"#,
+        )
+        .unwrap();
+
+        let home_dir = TempDir::new().unwrap();
+        let home_cfg_dir = home_dir.path().join(".config").join("nixpkgs-notifier");
+        fs::create_dir_all(&home_cfg_dir).unwrap();
+        fs::write(
+            home_cfg_dir.join("config.toml"),
+            r#"
+api_url = "http://home-fallback:8787"
+discord_webhook_url = "https://discord.com/api/webhooks/2/home"
+"#,
+        )
+        .unwrap();
+
+        // Absolute XDG_CONFIG_HOME takes priority over HOME/.config.
+        let xdg_str = xdg_dir.path().to_str().unwrap().to_string();
+        let home_str = home_dir.path().to_str().unwrap().to_string();
+        let mut env_map = HashMap::new();
+        env_map.insert("XDG_CONFIG_HOME", xdg_str);
+        env_map.insert("HOME", home_str.clone());
+
+        let cfg =
+            AppConfig::resolve_with_env(CliServeOverrides::default(), |k| env_map.get(k).cloned())
+                .unwrap();
+        assert_eq!(cfg.listen, "127.0.0.1:9191");
+        assert_eq!(cfg.default_repo, "nix-community/home-manager");
+        assert_eq!(
+            cfg.load_discord_webhook_url().unwrap(),
+            "https://discord.com/api/webhooks/1/xdg"
+        );
+
+        let client_url =
+            resolve_client_api_url_with_env(None, None, |k| env_map.get(k).cloned()).unwrap();
+        assert_eq!(client_url, "http://bastion:8787");
+
+        // Relative XDG_CONFIG_HOME is ignored per XDG Base Directory Specification, falling back to HOME/.config.
+        let mut rel_env = HashMap::new();
+        rel_env.insert("XDG_CONFIG_HOME", "relative/config".to_string());
+        rel_env.insert("HOME", home_str);
+
+        let fallback_url =
+            resolve_client_api_url_with_env(None, None, |k| rel_env.get(k).cloned()).unwrap();
+        assert_eq!(fallback_url, "http://home-fallback:8787");
+    }
+
+    #[test]
+    fn ignores_missing_xdg_config_and_enforces_explicit_and_syntax_errors() {
+        let empty_xdg = TempDir::new().unwrap();
+        let empty_xdg_str = empty_xdg.path().to_str().unwrap().to_string();
+        let mut env_map = HashMap::new();
+        env_map.insert("XDG_CONFIG_HOME", empty_xdg_str);
+
+        // Missing implicit XDG file falls back cleanly to built-in defaults.
+        let url = resolve_client_api_url_with_env(None, None, |k| env_map.get(k).cloned()).unwrap();
+        assert_eq!(url, DEFAULT_API_URL);
+
+        let cfg = AppConfig::resolve_with_env(
+            CliServeOverrides {
+                discord_webhook_url: Some("https://discord.com/api/webhooks/1/cli".to_string()),
+                ..Default::default()
+            },
+            |k| env_map.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(cfg.default_repo, "NixOS/nixpkgs");
+
+        // Explicit missing --config still fails fast.
+        let missing_explicit = empty_xdg.path().join("does-not-exist.toml");
+        assert!(matches!(
+            resolve_client_api_url_with_env(None, Some(&missing_explicit), |k| {
+                env_map.get(k).cloned()
+            }),
+            Err(ConfigError::ReadFile { .. })
+        ));
+
+        // Existing XDG config with invalid TOML fails fast instead of being silently ignored.
+        let bad_cfg_dir = empty_xdg.path().join("nixpkgs-notifier");
+        fs::create_dir_all(&bad_cfg_dir).unwrap();
+        fs::write(bad_cfg_dir.join("config.toml"), "listen = [broken").unwrap();
+        assert!(matches!(
+            resolve_client_api_url_with_env(None, None, |k| env_map.get(k).cloned()),
+            Err(ConfigError::ParseToml { .. })
+        ));
+
+        // Explicit --config overrides the XDG file.
+        let explicit_toml = NamedTempFile::new().unwrap();
+        fs::write(explicit_toml.path(), "api_url = \"http://override:9999\"\n").unwrap();
+        let overridden = resolve_client_api_url_with_env(None, Some(explicit_toml.path()), |k| {
+            env_map.get(k).cloned()
+        })
+        .unwrap();
+        assert_eq!(overridden, "http://override:9999");
     }
 }
