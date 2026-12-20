@@ -6,6 +6,11 @@ const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const REPO_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
 
 const MILESTONE_META = {
+  item_added: {
+    label: "Added",
+    detail: "Added to watch list (item_added)",
+    badgeClass: "ms-item_added",
+  },
   pr_merged: {
     label: "Merged",
     detail: "Pull request merged (pr_merged)",

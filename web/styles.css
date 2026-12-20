@@ -1138,6 +1138,12 @@ a.sha-pill:hover {
   white-space: nowrap;
 }
 
+.milestone-badge.ms-item_added {
+  color: var(--nixos-sky-text);
+  background: var(--nixos-sky-bg);
+  border: 1px solid var(--nixos-sky-border);
+}
+
 .milestone-badge.ms-pr_merged {
   color: var(--teal-text);
   background: var(--teal-bg);

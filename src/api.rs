@@ -426,6 +426,7 @@ mod tests {
                     },
                     repos,
                     auth_required: false,
+                    notify_on_add: true,
                 },
                 items: Vec::new(),
                 events: Vec::new(),

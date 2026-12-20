@@ -40,8 +40,8 @@ The script executes five steps:
   1. Create and seed a temporary GitHub test repository.
   2. Start a local nixpkgs-notifier daemon against that test repository.
   3. Create two pull requests and one issue, then add them with the CLI.
-  4. Merge, promote branches, and close items to trigger five Discord alerts.
-  5. Verify that all three items complete and all five alerts deliver.
+  4. Merge, promote branches, and close items to trigger Discord alerts.
+  5. Verify that all three items complete and all eight alerts deliver.
 
 Options:
   --webhook-url <URL>    Use this Discord webhook URL.
@@ -421,13 +421,16 @@ json_verify_final_state() {
       --argjson pr_b "${pr_b}" \
       --argjson issue_c "${issue_c}" \
       '
-      ([.[] | select(.delivery_status == "delivered")] | length == 5)
+      ([.[] | select(.delivery_status == "delivered")] | length == 8)
+      and ([.[] | select(.item_number == $pr_a and .milestone == "item_added" and .delivery_status == "delivered")] | length == 1)
+      and ([.[] | select(.item_number == $pr_b and .milestone == "item_added" and .delivery_status == "delivered")] | length == 1)
+      and ([.[] | select(.item_number == $issue_c and .milestone == "item_added" and .delivery_status == "delivered")] | length == 1)
       and ([.[] | select(.item_number == $pr_a and .milestone == "pr_merged" and .delivery_status == "delivered")] | length == 1)
       and ([.[] | select(.item_number == $pr_a and .milestone == "branch:nixpkgs-unstable" and .delivery_status == "delivered")] | length == 1)
       and ([.[] | select(.item_number == $pr_a and .milestone == "branch:nixos-unstable" and .delivery_status == "delivered")] | length == 1)
       and ([.[] | select(.item_number == $pr_b and .milestone == "pr_closed" and .delivery_status == "delivered")] | length == 1)
       and ([.[] | select(.item_number == $issue_c and .milestone == "issue_closed" and .delivery_status == "delivered")] | length == 1)
-      ' <<<"${events_json}" >/dev/null || die "Final event check failed: expected 5 delivered Discord notifications."
+      ' <<<"${events_json}" >/dev/null || die "Final event check failed: expected 8 delivered Discord notifications."
   else
     python3 -c '
 import json, sys
@@ -445,16 +448,19 @@ delivered = [
     if ev.get("delivery_status") == "delivered"
 ]
 expected = {
+    (pr_a, "item_added"),
+    (pr_b, "item_added"),
+    (issue_c, "item_added"),
     (pr_a, "pr_merged"),
     (pr_a, "branch:nixpkgs-unstable"),
     (pr_a, "branch:nixos-unstable"),
     (pr_b, "pr_closed"),
     (issue_c, "issue_closed"),
 }
-if len(delivered) != 5 or set(delivered) != expected:
+if len(delivered) != 8 or set(delivered) != expected:
     sys.exit(2)
 ' "${items_json}" "${events_json}" "${pr_a}" "${pr_b}" "${issue_c}" \
-      || die "Final state verification failed: expected 3 completed items and 5 delivered notifications."
+      || die "Final state verification failed: expected 3 completed items and 8 delivered notifications."
   fi
 }
 
@@ -540,6 +546,8 @@ main() {
   unset \
     NIXPKGS_NOTIFIER_CONFIG \
     NIXPKGS_NOTIFIER_API_URL \
+    NIXPKGS_NOTIFIER_API_KEY \
+    NIXPKGS_NOTIFIER_API_KEY_FILE \
     NIXPKGS_NOTIFIER_LISTEN \
     NIXPKGS_NOTIFIER_DB_PATH \
     NIXPKGS_NOTIFIER_POLL_INTERVAL_SECS \
@@ -551,6 +559,7 @@ main() {
     NIXPKGS_NOTIFIER_BRANCHES \
     NIXPKGS_NOTIFIER_BASE_BRANCHES \
     NIXPKGS_NOTIFIER_EVENTS \
+    NIXPKGS_NOTIFIER_NOTIFY_ON_ADD \
     NIXPKGS_NOTIFIER_WATCH
 
   umask 077
@@ -770,8 +779,8 @@ EOF
     "${issue_c_num}"
 
   TEST_COMPLETED=1
-  printf '\nSUCCESS: All 3 items reached completed status and all 5 Discord notifications delivered.\n'
-  printf 'Check your Discord channel for the 5 embeds from %s.\n' "${FULL_REPO}"
+  printf '\nSUCCESS: All 3 items reached completed status and all 8 Discord notifications delivered.\n'
+  printf 'Check your Discord channel for the 8 embeds from %s.\n' "${FULL_REPO}"
 
   if [[ "${PAUSE_BEFORE_EXIT}" -eq 1 ]]; then
     printf '\nWeb dashboard is live at %s/ (listening on %s)\n' "${API_URL}" "${LISTEN_ADDR}"

@@ -227,7 +227,8 @@ fn validate_webhook_url(raw: &str) -> anyhow::Result<String> {
 
 fn milestone_embed_color(milestone: &Milestone) -> u32 {
     match milestone {
-        Milestone::PrMerged => 0x8957E5, // purple
+        Milestone::ItemAdded => 0x58A6FF, // sky blue
+        Milestone::PrMerged => 0x8957E5,  // purple
         Milestone::PrBranch(branch) => match branch.as_str() {
             "nixos-unstable" => 0x238636,   // green
             "nixpkgs-unstable" => 0x1F6FEB, // blue
@@ -242,6 +243,10 @@ fn milestone_description(item: &WatchedItem, event: &MilestoneEvent) -> String {
     let item_ref = format!("{}#{}", item.repo, item.number);
     let label = event.milestone.label();
     match (&event.milestone, item.base_ref.as_deref()) {
+        (Milestone::ItemAdded, Some(base_ref)) => {
+            format!("{label} for `{item_ref}` (target branch `{base_ref}`).")
+        }
+        (Milestone::ItemAdded, None) => format!("{label} for `{item_ref}`."),
         (Milestone::IssueClosed, _) => format!("{label} for `{item_ref}`."),
         (Milestone::PrClosed, Some(base_ref)) => {
             format!("{label} for `{item_ref}` (target branch `{base_ref}`).")
@@ -580,8 +585,9 @@ mod tests {
         assert_eq!(fields[2]["name"], "Milestone");
         assert_eq!(fields[2]["value"], "pr_merged");
 
-        // Verify all 6 milestone color categories and custom branch descriptions.
+        // Verify all 7 milestone color categories and custom branch descriptions.
         let expected_colors = [
+            (Milestone::ItemAdded, 0x58A6FF_u64),
             (Milestone::PrMerged, 0x8957E5_u64),
             (Milestone::nixos_unstable(), 0x238636_u64),
             (Milestone::nixpkgs_unstable(), 0x1F6FEB_u64),
@@ -604,7 +610,7 @@ mod tests {
             assert!(description.contains(&label));
             assert!(description.contains("nix-community/home-manager#5432"));
         }
-        assert_eq!(distinct_colors.len(), 6);
+        assert_eq!(distinct_colors.len(), 7);
 
         // Additional custom branch (e.g. release-25.05) also uses teal (0x0D9488).
         let release_event = sample_event(

@@ -184,6 +184,7 @@ where
         default_repo = %app_config.default_repo,
         configured_repos = app_config.repos.len(),
         poll_interval_secs = poll_interval.as_secs(),
+        notify_on_add = app_config.notify_on_add,
         auth_required = api_key.is_some(),
         "starting nixpkgs-notifier daemon"
     );

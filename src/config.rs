@@ -49,6 +49,10 @@ pub enum ConfigError {
     MissingDiscordWebhook,
     #[error("invalid integer in environment variable {name}='{value}'")]
     InvalidEnvInt { name: &'static str, value: String },
+    #[error(
+        "invalid boolean in environment variable {name}='{value}': expected true/false, 1/0, yes/no, or on/off"
+    )]
+    InvalidEnvBool { name: &'static str, value: String },
     #[error("cannot set both {inline_key} and {file_key} in {layer}")]
     ConflictingSecretSources {
         layer: &'static str,
@@ -299,6 +303,7 @@ pub struct FileConfig {
     pub branches: Option<Vec<String>>,
     pub base_branches: Option<Vec<String>>,
     pub events: Option<Vec<String>>,
+    pub notify_on_add: Option<bool>,
     pub watch: Option<Vec<String>>,
     #[serde(default)]
     pub repos: BTreeMap<String, FileRepoConfig>,
@@ -327,6 +332,7 @@ impl fmt::Debug for FileConfig {
             .field("branches", &self.branches)
             .field("base_branches", &self.base_branches)
             .field("events", &self.events)
+            .field("notify_on_add", &self.notify_on_add)
             .field("watch", &self.watch)
             .field("repos", &self.repos)
             .finish()
@@ -375,6 +381,7 @@ pub struct CliServeOverrides {
     pub no_branches: bool,
     pub base_branches: Option<Vec<String>>,
     pub events: Option<Vec<String>>,
+    pub notify_on_add: Option<bool>,
     pub watch: Vec<String>,
 }
 
@@ -389,6 +396,7 @@ pub struct AppConfig {
     pub default_repo: String,
     pub default_rule: RepoRule,
     pub global_events: EventFilter,
+    pub notify_on_add: bool,
     pub repos: BTreeMap<String, RepoRule>,
     pub watch: Vec<String>,
 }
@@ -408,6 +416,17 @@ where
     env_fn(key)
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+fn parse_env_bool(name: &'static str, raw: &str) -> Result<bool, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(ConfigError::InvalidEnvBool {
+            name,
+            value: raw.to_string(),
+        }),
+    }
 }
 
 pub fn default_config_path_with_env<F>(env_fn: &F) -> Option<PathBuf>
@@ -580,6 +599,7 @@ impl AppConfig {
             default_repo: DEFAULT_REPO.to_string(),
             default_rule,
             global_events: EventFilter::default_all(),
+            notify_on_add: true,
             repos: BTreeMap::new(),
             watch: Vec::new(),
         }
@@ -597,6 +617,7 @@ impl AppConfig {
             default_repo: DEFAULT_REPO.to_string(),
             default_rule,
             global_events: EventFilter::default_all(),
+            notify_on_add: true,
             repos: BTreeMap::new(),
             watch: Vec::new(),
         }
@@ -776,6 +797,16 @@ impl AppConfig {
             None => EventFilter::default_all(),
         };
 
+        let env_notify_on_add = match non_empty_env(&env_fn, "NIXPKGS_NOTIFIER_NOTIFY_ON_ADD") {
+            Some(val) => Some(parse_env_bool("NIXPKGS_NOTIFIER_NOTIFY_ON_ADD", &val)?),
+            None => None,
+        };
+        let notify_on_add = cli
+            .notify_on_add
+            .or(env_notify_on_add)
+            .or(file_cfg.notify_on_add)
+            .unwrap_or(true);
+
         // Check if `[repos.<default_repo>]` also exists in file_cfg.
         let file_default_repo_entry = file_cfg
             .repos
@@ -911,6 +942,7 @@ impl AppConfig {
             default_repo,
             default_rule,
             global_events,
+            notify_on_add,
             repos,
             watch,
         })
@@ -965,6 +997,7 @@ impl AppConfig {
             default_rule: self.default_rule.to_public(),
             repos: public_repos,
             auth_required: self.api_key.is_some(),
+            notify_on_add: self.notify_on_add,
         }
     }
 }
@@ -1147,6 +1180,8 @@ mod tests {
         );
         assert!(cfg.default_rule.should_notify(&Milestone::PrClosed));
         assert!(cfg.default_rule.should_notify(&Milestone::IssueClosed));
+        assert!(cfg.notify_on_add);
+        assert!(cfg.to_public_config().notify_on_add);
 
         // Unconfigured external repository defaults to branches = [] and global events.
         let ext = cfg.rule_for_repo("tokio-rs/axum");
@@ -1756,5 +1791,92 @@ default_repo = "org/xdg-repo"
         .unwrap();
         assert_eq!(default_client.api_url, DEFAULT_API_URL);
         assert_eq!(default_client.api_key, None);
+    }
+
+    #[test]
+    fn resolves_notify_on_add_default_toml_env_and_cli_precedence() {
+        let toml_false = NamedTempFile::new().unwrap();
+        fs::write(
+            toml_false.path(),
+            r#"
+discord_webhook_url = "https://discord.com/api/webhooks/1/abc"
+notify_on_add = false
+"#,
+        )
+        .unwrap();
+
+        // TOML `notify_on_add = false` overrides default `true`.
+        let from_toml = AppConfig::resolve_with_env(
+            CliServeOverrides {
+                config_file: Some(toml_false.path().to_path_buf()),
+                ..Default::default()
+            },
+            |_| None,
+        )
+        .unwrap();
+        assert!(!from_toml.notify_on_add);
+        assert!(!from_toml.to_public_config().notify_on_add);
+
+        // Env `NIXPKGS_NOTIFIER_NOTIFY_ON_ADD` overrides TOML.
+        for (raw, expected) in [
+            ("true", true),
+            ("1", true),
+            ("YES", true),
+            ("on", true),
+            ("false", false),
+            ("0", false),
+            ("No", false),
+            ("OFF", false),
+        ] {
+            let from_env = AppConfig::resolve_with_env(
+                CliServeOverrides {
+                    config_file: Some(toml_false.path().to_path_buf()),
+                    ..Default::default()
+                },
+                |k| (k == "NIXPKGS_NOTIFIER_NOTIFY_ON_ADD").then(|| raw.to_string()),
+            )
+            .unwrap();
+            assert_eq!(from_env.notify_on_add, expected, "raw env={raw}");
+        }
+
+        // CLI overrides env and TOML.
+        let from_cli_false = AppConfig::resolve_with_env(
+            CliServeOverrides {
+                config_file: Some(toml_false.path().to_path_buf()),
+                notify_on_add: Some(false),
+                ..Default::default()
+            },
+            |k| (k == "NIXPKGS_NOTIFIER_NOTIFY_ON_ADD").then(|| "true".to_string()),
+        )
+        .unwrap();
+        assert!(!from_cli_false.notify_on_add);
+
+        let from_cli_true = AppConfig::resolve_with_env(
+            CliServeOverrides {
+                config_file: Some(toml_false.path().to_path_buf()),
+                notify_on_add: Some(true),
+                ..Default::default()
+            },
+            |k| (k == "NIXPKGS_NOTIFIER_NOTIFY_ON_ADD").then(|| "false".to_string()),
+        )
+        .unwrap();
+        assert!(from_cli_true.notify_on_add);
+
+        // Invalid boolean env fails fast.
+        let err = AppConfig::resolve_with_env(
+            CliServeOverrides {
+                discord_webhook_url: Some("https://discord.com/api/webhooks/1/abc".to_string()),
+                ..Default::default()
+            },
+            |k| (k == "NIXPKGS_NOTIFIER_NOTIFY_ON_ADD").then(|| "maybe".to_string()),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidEnvBool {
+                name: "NIXPKGS_NOTIFIER_NOTIFY_ON_ADD",
+                ..
+            }
+        ));
     }
 }

@@ -258,9 +258,12 @@
             listenAddress = "[::]:9123";
             discordWebhookUrl = "https://discord.com/api/webhooks/123456/example";
             apiKey = "inline-secret";
+            notifyOnAdd = false;
           };
           hmIpv6InlineKeyOk =
             lib.all (a: a.assertion) hmIpv6InlineKeyEval.config.assertions
+            && hmIpv6InlineKeyEval.config.services.nixpkgs-notifier.notifyOnAdd == false
+            && hmEval.config.services.nixpkgs-notifier.notifyOnAdd == true
             && hmIpv6InlineKeyEval.config.home.sessionVariables.NIXPKGS_NOTIFIER_API_URL == "http://[::1]:9123"
             && !(hmIpv6InlineKeyEval.config.home.sessionVariables ? NIXPKGS_NOTIFIER_API_KEY)
             && !(hmIpv6InlineKeyEval.config.home.sessionVariables ? NIXPKGS_NOTIFIER_API_KEY_FILE)
@@ -380,6 +383,12 @@
                 installCli = false;
               };
 
+              nixosDisableNotifyOnAddEval = evalNixos {
+                enable = true;
+                discordWebhookUrlFile = "/run/secrets/discord-webhook";
+                notifyOnAdd = false;
+              };
+
               nixosApiKeyStoreRejectEval = evalNixos {
                 apiKeyFile = "${builtins.storeDir}/fake-api-key";
               };
@@ -424,6 +433,9 @@
                 assert !(lib.all (a: a.assertion) nixosApiKeyStoreRejectEval.config.assertions);
                 assert !(lib.all (a: a.assertion) nixosBothApiKeysRejectEval.config.assertions);
                 assert !(lib.all (a: a.assertion) nixosBadFirewallPortRejectEval.config.assertions);
+                assert nixosEval.config.services.nixpkgs-notifier.notifyOnAdd == true;
+                assert lib.all (a: a.assertion) nixosDisableNotifyOnAddEval.config.assertions;
+                assert nixosDisableNotifyOnAddEval.config.services.nixpkgs-notifier.notifyOnAdd == false;
                 pkgs.runCommand "nixos-module-eval-check" { } ''
                   printf '%s\n' ${lib.escapeShellArg svc.script} > "$out"
                 '';

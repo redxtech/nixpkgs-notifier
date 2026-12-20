@@ -845,14 +845,14 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
     assert!(public_cfg.repos.is_empty());
 
     // -------------------------------------------------------------------------
-    // 1. Seed + CLI Add
+    // 1. Seed + CLI Add (sends item_added notifications by default, never baseline milestones)
     // -------------------------------------------------------------------------
     let seeded = api::seed_configured_items(harness.poller.as_ref(), &[String::from("100")]).await;
     assert_eq!(seeded, 1);
     assert_eq!(
         harness.discord_request_count(),
-        0,
-        "zero Discord webhooks must be sent for baseline milestones"
+        1,
+        "seeding a new item must send only the item_added webhook and no baseline milestones"
     );
 
     let add_pr_output = harness
@@ -891,9 +891,13 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
 
     assert_eq!(
         harness.discord_request_count(),
-        0,
-        "adding open items must not trigger any Discord webhooks"
+        3,
+        "adding 3 new items must send 3 item_added webhooks by default"
     );
+    let added_embeds = harness.delivered_embeds();
+    assert_eq!(added_embeds.len(), 3);
+    assert!(added_embeds.iter().all(|e| e.milestone == "item_added"));
+    assert!(added_embeds.iter().all(|e| e.color == 0x58A6FF));
 
     let active_list = harness
         .run_cli(Commands::List {
@@ -940,14 +944,17 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
     let embeds = harness.delivered_embeds();
     assert_eq!(
         embeds.len(),
-        3,
-        "expected 3 Discord webhook embeds, got: {embeds:?}"
+        6,
+        "expected 3 item_added + 3 transition Discord webhook embeds, got: {embeds:?}"
     );
 
     let embed_100 = embeds
         .iter()
-        .find(|e| e.url == "https://github.com/NixOS/nixpkgs/pull/100")
-        .expect("missing Discord embed for PR #100");
+        .find(|e| {
+            e.url == "https://github.com/NixOS/nixpkgs/pull/100"
+                && e.milestone == "branch:nixos-unstable"
+        })
+        .expect("missing Discord embed for PR #100 branch:nixos-unstable");
     assert_eq!(
         embed_100.title,
         "NixOS/nixpkgs#100: ripgrep: 14.1.0 -> 14.1.1"
@@ -968,8 +975,10 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
 
     let embed_101 = embeds
         .iter()
-        .find(|e| e.url == "https://github.com/NixOS/nixpkgs/pull/101")
-        .expect("missing Discord embed for PR #101");
+        .find(|e| {
+            e.url == "https://github.com/NixOS/nixpkgs/pull/101" && e.milestone == "pr_merged"
+        })
+        .expect("missing Discord embed for PR #101 pr_merged");
     assert_eq!(embed_101.title, "NixOS/nixpkgs#101: bat: 0.24.0 -> 0.25.0");
     assert_eq!(embed_101.repository, "NixOS/nixpkgs");
     assert_eq!(embed_101.kind, "PR");
@@ -987,8 +996,10 @@ async fn e2e_full_lifecycle_seed_cli_poll_dispatch_events_and_remove() {
 
     let embed_102 = embeds
         .iter()
-        .find(|e| e.url == "https://github.com/NixOS/nixpkgs/issues/102")
-        .expect("missing Discord embed for Issue #102");
+        .find(|e| {
+            e.url == "https://github.com/NixOS/nixpkgs/issues/102" && e.milestone == "issue_closed"
+        })
+        .expect("missing Discord embed for Issue #102 issue_closed");
     assert_eq!(
         embed_102.title,
         "NixOS/nixpkgs#102: nixos/systemd: unit ordering regression"
@@ -1171,6 +1182,7 @@ async fn e2e_multi_repo_toml_config_custom_branches_selective_muting_and_unconfi
 
     let toml_config = r#"
 default_repo = "NixOS/nixpkgs"
+notify_on_add = false
 watch = ["acme/webapp#202"]
 
 [repos."NixOS/nixpkgs"]
@@ -1537,7 +1549,8 @@ async fn e2e_discord_429_retry_after_recovers_via_outbox_and_conditional_etags()
     ));
 
     // Configure Mock Discord Webhook server to fail the first delivery with HTTP 429 + Retry-After: 1.
-    let harness = E2eHarness::start(initial_github, 1).await;
+    // Disable notify_on_add here so the 429 targets the pr_merged poll transition.
+    let harness = E2eHarness::start_with_toml(initial_github, 1, "notify_on_add = false\n").await;
 
     harness
         .run_cli(Commands::Add {
@@ -1689,7 +1702,8 @@ async fn e2e_manual_poll_endpoint_web_assets_and_cli_subcommand_triggers_cycle_a
     ));
 
     // Configure Mock Discord to rate-limit the first webhook attempt with HTTP 429 + Retry-After: 1.
-    let harness = E2eHarness::start(initial_github, 1).await;
+    // Disable notify_on_add here so the 429 targets the manual poll cycle.
+    let harness = E2eHarness::start_with_toml(initial_github, 1, "notify_on_add = false\n").await;
 
     harness
         .run_cli(Commands::Add {
@@ -1994,7 +2008,8 @@ async fn e2e_api_key_file_protects_mutations_while_reads_stay_open_and_authentic
         poll_out,
         "Poll complete: checked 2 item(s), recorded 2 milestone(s), sent 2 notification(s), retried 0 notification(s).\n"
     );
-    assert_eq!(harness.delivered_embeds().len(), 2);
+    // 2 item_added webhooks (delivered on add) + 2 milestone transition webhooks = 4 total.
+    assert_eq!(harness.delivered_embeds().len(), 4);
 
     // Unauthenticated list and events reflect the completed items and delivered webhooks.
     let completed_list = harness
@@ -2051,4 +2066,123 @@ async fn e2e_api_key_file_protects_mutations_while_reads_stay_open_and_authentic
         .await
         .expect("unauthenticated final list should succeed");
     assert_eq!(final_list, "No watched items.\n");
+}
+
+#[tokio::test]
+async fn e2e_notify_on_add_sends_by_default_recovers_from_429_and_respects_disable_option() {
+    // 1. Default enabled (`notify_on_add = true`): first add hits HTTP 429 and recovers via outbox,
+    //    second add delivers immediately, duplicate add sends nothing.
+    let mut github_enabled = MockGitHubState::new(TEST_GITHUB_TOKEN);
+    github_enabled.insert_pull(MockPull::open(
+        DEFAULT_REPO,
+        501,
+        "fd: 10.1.0 -> 10.2.0",
+        "master",
+    ));
+    github_enabled.insert_issue(MockIssue::open(
+        "acme/webapp",
+        502,
+        "docs: clarify webhook config",
+    ));
+
+    let enabled = E2eHarness::start(github_enabled, 1).await;
+
+    let cfg: PublicConfigResponse = reqwest::get(format!("{}/api/v1/config", enabled.daemon_url))
+        .await
+        .expect("GET /api/v1/config")
+        .json()
+        .await
+        .expect("decode PublicConfigResponse");
+    assert!(cfg.notify_on_add);
+
+    // First add succeeds even when Discord returns HTTP 429; item_added stays pending in outbox.
+    let add_501 = enabled
+        .run_cli(Commands::Add {
+            input: "501".into(),
+        })
+        .await;
+    assert!(add_501.contains("Watching NixOS/nixpkgs#501 (pr): fd: 10.1.0 -> 10.2.0"));
+    assert_eq!(enabled.discord_request_count(), 1);
+    assert!(enabled.delivered_embeds().is_empty());
+
+    // Second add delivers immediately (mock Discord only fails the first request).
+    let add_502 = enabled
+        .run_cli(Commands::Add {
+            input: "acme/webapp#502".into(),
+        })
+        .await;
+    assert!(add_502.contains("Watching acme/webapp#502 (issue): docs: clarify webhook config"));
+    assert_eq!(enabled.discord_request_count(), 2);
+    assert_eq!(enabled.delivered_embeds().len(), 1);
+
+    // Duplicate add sends no extra Discord request.
+    enabled
+        .run_cli(Commands::Add {
+            input: "acme/webapp#502".into(),
+        })
+        .await;
+    assert_eq!(enabled.discord_request_count(), 2);
+
+    // Wait past Retry-After: 1s and flush outbox to deliver #501 item_added.
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    let (sent, retried) = enabled
+        .poller
+        .flush_outbox()
+        .await
+        .expect("flush_outbox should deliver retried item_added");
+    assert_eq!((sent, retried), (1, 0));
+
+    let embeds = enabled.delivered_embeds();
+    assert_eq!(embeds.len(), 2);
+    let pr_embed = embeds
+        .iter()
+        .find(|e| e.url == "https://github.com/NixOS/nixpkgs/pull/501")
+        .expect("expected item_added embed for PR #501");
+    assert_eq!(pr_embed.milestone, "item_added");
+    assert_eq!(pr_embed.color, 0x58A6FF);
+    assert!(pr_embed.description.contains("Added to watch list"));
+    assert!(pr_embed.description.contains("master"));
+    assert_eq!(
+        pr_embed.tracker.as_deref(),
+        Some("[nixpk.gs PR tracker](https://nixpk.gs/pr-tracker.html?pr=501)")
+    );
+
+    let issue_embed = embeds
+        .iter()
+        .find(|e| e.url == "https://github.com/acme/webapp/issues/502")
+        .expect("expected item_added embed for acme/webapp#502");
+    assert_eq!(issue_embed.milestone, "item_added");
+    assert_eq!(issue_embed.kind, "Issue");
+    assert_eq!(issue_embed.tracker, None);
+    assert!(issue_embed.description.contains("Added to watch list"));
+
+    // 2. Disabled (`notify_on_add = false`): reports false in /api/v1/config and sends zero webhooks on add.
+    let mut github_disabled = MockGitHubState::new(TEST_GITHUB_TOKEN);
+    github_disabled.insert_issue(MockIssue::open(
+        DEFAULT_REPO,
+        503,
+        "silent issue registration",
+    ));
+    let disabled = E2eHarness::start_with_toml(github_disabled, 0, "notify_on_add = false\n").await;
+
+    let disabled_cfg: PublicConfigResponse =
+        reqwest::get(format!("{}/api/v1/config", disabled.daemon_url))
+            .await
+            .expect("GET /api/v1/config")
+            .json()
+            .await
+            .expect("decode PublicConfigResponse");
+    assert!(!disabled_cfg.notify_on_add);
+
+    disabled
+        .run_cli(Commands::Add {
+            input: "#503".into(),
+        })
+        .await;
+    assert_eq!(disabled.discord_request_count(), 0);
+    assert!(disabled.delivered_embeds().is_empty());
+    assert_eq!(
+        disabled.run_cli(Commands::Events { limit: 10 }).await,
+        "No recorded events.\n"
+    );
 }

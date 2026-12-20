@@ -809,6 +809,30 @@ impl ItemService for Poller {
             }
         }
 
+        if self.config.notify_on_add {
+            let recorded = self
+                .db
+                .record_milestone(
+                    &repo,
+                    parsed.number,
+                    &Milestone::ItemAdded,
+                    false,
+                    true,
+                    now,
+                )
+                .map_err(map_db_error)?;
+            if recorded.is_some()
+                && let Err(err) = self.flush_outbox().await
+            {
+                tracing::warn!(
+                    repo = %repo,
+                    item_number = parsed.number,
+                    error = %err,
+                    "failed to flush outbox after recording item_added notification"
+                );
+            }
+        }
+
         let (stored_item, milestones) = self
             .db
             .get_item_records(&repo, parsed.number)
@@ -1495,7 +1519,10 @@ base_branches = ["main"]
         assert_eq!(cycle2.notifications_sent, 2);
 
         let delivered = notifier.delivered_milestones();
-        assert_eq!(delivered.len(), 7);
+        assert_eq!(delivered.len(), 10);
+        assert!(delivered.contains(&("NixOS/nixpkgs".to_string(), 101, Milestone::ItemAdded)));
+        assert!(delivered.contains(&("acme/webapp".to_string(), 42, Milestone::ItemAdded)));
+        assert!(delivered.contains(&("tokio-rs/axum".to_string(), 101, Milestone::ItemAdded)));
         assert!(delivered.contains(&(
             "NixOS/nixpkgs".to_string(),
             101,
@@ -1542,6 +1569,7 @@ base_branches = ["main"]
     async fn event_filter_marks_disabled_milestones_skipped_without_webhooks_and_notifies_enabled()
     {
         let mut cfg = AppConfig::default_nixpkgs(PathBuf::from("/dev/null"));
+        cfg.notify_on_add = false;
         let filter = EventFilter::parse_tokens(["branch:nixos-unstable"]).unwrap();
         cfg.global_events = filter.clone();
         cfg.default_rule = RepoRule {
@@ -1898,7 +1926,7 @@ base_branches = ["main"]
         let cycle7 = poller.poll_cycle().await.unwrap();
         assert_eq!(cycle7.milestones_recorded, 3);
         assert_eq!(cycle7.notifications_sent, 3);
-        assert_eq!(notifier.delivered_milestones().len(), 7);
+        assert_eq!(notifier.delivered_milestones().len(), 10);
     }
 
     #[tokio::test]
@@ -1939,22 +1967,37 @@ base_branches = ["main"]
         assert!(outcome.created);
         assert!(outcome.summary.item.tracks_branches);
         assert_eq!(outcome.summary.item.tracking_status, TrackingStatus::Active);
-        assert_eq!(outcome.summary.milestones.len(), 2);
+        assert_eq!(outcome.summary.milestones.len(), 3);
+        let baseline_milestones: Vec<&MilestoneEvent> = outcome
+            .summary
+            .milestones
+            .iter()
+            .filter(|m| m.milestone != Milestone::ItemAdded)
+            .collect();
+        assert_eq!(baseline_milestones.len(), 2);
         assert!(
-            outcome
-                .summary
-                .milestones
+            baseline_milestones
                 .iter()
                 .all(|m| m.is_baseline && m.delivery_status == DeliveryStatus::SkippedBaseline)
         );
+        let added_event = outcome
+            .summary
+            .milestones
+            .iter()
+            .find(|m| m.milestone == Milestone::ItemAdded)
+            .expect("expected item_added event on registration");
+        assert!(!added_event.is_baseline);
+        assert_eq!(added_event.delivery_status, DeliveryStatus::Delivered);
         assert_eq!(poller.flush_outbox().await.unwrap(), (0, 0));
 
-        // Re-registering via bare number is idempotent and makes no extra GitHub calls.
+        // Re-registering via bare number is idempotent and makes no extra GitHub or webhook calls.
         let calls_before = github.fetch_issue_calls();
+        let attempts_before = notifier.total_attempts();
         let dup = poller.register_item("351234").await.unwrap();
         assert!(!dup.created);
         assert_eq!(dup.summary, outcome.summary);
         assert_eq!(github.fetch_issue_calls(), calls_before);
+        assert_eq!(notifier.total_attempts(), attempts_before);
 
         // Advance nixos-unstable -> delivers only branch:nixos-unstable and completes.
         github.set_branch(
@@ -1969,11 +2012,14 @@ base_branches = ["main"]
         assert_eq!(landed.notifications_sent, 1);
         assert_eq!(
             notifier.delivered_milestones(),
-            vec![(
-                DEFAULT_REPO.to_string(),
-                351_234,
-                Milestone::branch("nixos-unstable")
-            )]
+            vec![
+                (DEFAULT_REPO.to_string(), 351_234, Milestone::ItemAdded),
+                (
+                    DEFAULT_REPO.to_string(),
+                    351_234,
+                    Milestone::branch("nixos-unstable")
+                ),
+            ]
         );
 
         // 2. Open PR targeting release-26.05 -> tracks_branches = false, completes immediately on merge.
@@ -2109,7 +2155,9 @@ base_branches = ["main"]
 
     #[tokio::test]
     async fn webhook_429_retry_and_permanent_backoff_in_outbox() {
-        let (poller, github, notifier) = setup_default_poller();
+        let mut cfg = AppConfig::default_nixpkgs(PathBuf::from("/dev/null"));
+        cfg.notify_on_add = false;
+        let (poller, github, notifier) = setup_poller_with_config(cfg);
         github.set_open_issue(
             DEFAULT_REPO,
             370_001,
@@ -2290,7 +2338,7 @@ base_branches = ["main"]
             terminal_pr.summary.item.tracking_status,
             TrackingStatus::Completed
         );
-        assert_eq!(terminal_pr.summary.milestones.len(), 3);
+        assert_eq!(terminal_pr.summary.milestones.len(), 4);
 
         // Serialized concurrent trigger_poll via poll_lock + run_until_shutdown background loop.
         github.set_open_issue(DEFAULT_REPO, 390_001, "live issue", Some("\"lv-1\""));
@@ -2325,9 +2373,78 @@ base_branches = ["main"]
             .expect("poller loop should shut down promptly")
             .expect("poller task should not panic");
 
-        assert_eq!(notifier.delivered_milestones().len(), 2);
-        assert_eq!(poller.list_events(20).await.unwrap().len(), 7);
+        // 5 registered items (item_added) + 2 live issue closures = 7 delivered notifications.
+        assert_eq!(notifier.delivered_milestones().len(), 7);
+        // 5 baseline + 5 item_added + 2 live issue closures = 12 total events.
+        assert_eq!(poller.list_events(20).await.unwrap().len(), 12);
         assert!(poller.remove_item(None, 390_002).await.unwrap());
-        assert_eq!(poller.list_events(20).await.unwrap().len(), 6);
+        // Removing 390_002 cascades its item_added and issue_closed rows.
+        assert_eq!(poller.list_events(20).await.unwrap().len(), 10);
+    }
+
+    #[tokio::test]
+    async fn notify_on_add_sends_by_default_retries_via_outbox_and_can_be_disabled() {
+        // 1. Default enabled (`notify_on_add = true`) sends even when milestone `events = ["none"]`,
+        //    and retries via outbox when Discord rate-limits the initial delivery.
+        let mut enabled_cfg = AppConfig::default_nixpkgs(PathBuf::from("/dev/null"));
+        enabled_cfg.global_events = EventFilter::parse_tokens(["none"]).unwrap();
+        enabled_cfg.default_rule.events = EventFilter::parse_tokens(["none"]).unwrap();
+        let (poller, github, notifier) = setup_poller_with_config(enabled_cfg);
+
+        github.set_open_issue(
+            DEFAULT_REPO,
+            410_001,
+            "issue add notification",
+            Some("\"a1\""),
+        );
+        notifier.push_response(Err(NotifyError::Retryable {
+            message: "Discord webhook rate limited (HTTP 429)".to_string(),
+            retry_after: Some(Duration::from_secs(1)),
+        }));
+
+        let reg = poller.register_item("410001").await.unwrap();
+        assert!(reg.created);
+        assert_eq!(reg.summary.milestones.len(), 1);
+        assert_eq!(reg.summary.milestones[0].milestone, Milestone::ItemAdded);
+        assert_eq!(
+            reg.summary.milestones[0].delivery_status,
+            DeliveryStatus::Pending
+        );
+        assert_eq!(reg.summary.milestones[0].delivery_attempts, 1);
+        assert_eq!(notifier.total_attempts(), 1);
+        assert!(notifier.delivered_milestones().is_empty());
+
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(poller.flush_outbox().await.unwrap(), (1, 0));
+        assert_eq!(
+            notifier.delivered_milestones(),
+            vec![(DEFAULT_REPO.to_string(), 410_001, Milestone::ItemAdded)]
+        );
+
+        // Re-registering does not emit another notification.
+        let dup = poller.register_item("#410001").await.unwrap();
+        assert!(!dup.created);
+        assert_eq!(notifier.total_attempts(), 2);
+
+        // 2. Disabled (`notify_on_add = false`) records no item_added event and sends zero webhooks.
+        let mut disabled_cfg = AppConfig::default_nixpkgs(PathBuf::from("/dev/null"));
+        disabled_cfg.notify_on_add = false;
+        let (quiet_poller, quiet_github, quiet_notifier) = setup_poller_with_config(disabled_cfg);
+
+        quiet_github.set_pull(
+            DEFAULT_REPO,
+            410_002,
+            "silent add pr",
+            ItemState::Open,
+            false,
+            "master",
+            None,
+            Some("\"s1\""),
+        );
+        let quiet_reg = quiet_poller.register_item("410002").await.unwrap();
+        assert!(quiet_reg.created);
+        assert!(quiet_reg.summary.milestones.is_empty());
+        assert_eq!(quiet_notifier.total_attempts(), 0);
+        assert!(quiet_poller.list_events(10).await.unwrap().is_empty());
     }
 }

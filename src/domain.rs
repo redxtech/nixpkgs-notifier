@@ -185,6 +185,7 @@ impl FromStr for ItemStatusFilter {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Milestone {
+    ItemAdded,
     IssueClosed,
     PrClosed,
     PrMerged,
@@ -206,6 +207,7 @@ impl Milestone {
 
     pub fn as_code(&self) -> String {
         match self {
+            Self::ItemAdded => "item_added".to_string(),
             Self::IssueClosed => "issue_closed".to_string(),
             Self::PrClosed => "pr_closed".to_string(),
             Self::PrMerged => "pr_merged".to_string(),
@@ -215,6 +217,7 @@ impl Milestone {
 
     pub fn label(&self) -> String {
         match self {
+            Self::ItemAdded => "Added to watch list".to_string(),
             Self::IssueClosed => "Issue closed".to_string(),
             Self::PrClosed => "Pull request closed without merge".to_string(),
             Self::PrMerged => "Pull request merged".to_string(),
@@ -241,6 +244,7 @@ impl FromStr for Milestone {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim() {
+            "item_added" => Ok(Self::ItemAdded),
             "issue_closed" => Ok(Self::IssueClosed),
             "pr_closed" => Ok(Self::PrClosed),
             "pr_merged" => Ok(Self::PrMerged),
@@ -504,6 +508,10 @@ pub struct PublicRepoRule {
     pub events: Vec<String>,
 }
 
+fn default_notify_on_add() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicConfigResponse {
     pub default_repo: String,
@@ -511,6 +519,8 @@ pub struct PublicConfigResponse {
     pub repos: BTreeMap<String, PublicRepoRule>,
     #[serde(default)]
     pub auth_required: bool,
+    #[serde(default = "default_notify_on_add")]
+    pub notify_on_add: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -647,6 +657,13 @@ mod tests {
             Milestone::branch("nixos-unstable")
         );
 
+        assert_eq!(Milestone::ItemAdded.as_code(), "item_added");
+        assert_eq!(Milestone::ItemAdded.label(), "Added to watch list");
+        assert_eq!(
+            Milestone::from_str("item_added").unwrap(),
+            Milestone::ItemAdded
+        );
+
         let json = serde_json::to_string(&Milestone::nixos_unstable()).unwrap();
         assert_eq!(json, "\"branch:nixos-unstable\"");
         let parsed: Milestone = serde_json::from_str(&json).unwrap();
@@ -671,12 +688,15 @@ mod tests {
         }"#;
         let decoded: PublicConfigResponse = serde_json::from_str(legacy_json).unwrap();
         assert!(!decoded.auth_required);
+        assert!(decoded.notify_on_add);
 
         let with_auth = PublicConfigResponse {
             auth_required: true,
+            notify_on_add: false,
             ..decoded
         };
         let serialized = serde_json::to_value(&with_auth).unwrap();
         assert_eq!(serialized["auth_required"], serde_json::json!(true));
+        assert_eq!(serialized["notify_on_add"], serde_json::json!(false));
     }
 }

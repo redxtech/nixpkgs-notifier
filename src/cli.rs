@@ -88,6 +88,14 @@ pub struct ServeArgs {
     #[arg(long, value_delimiter = ',')]
     pub events: Option<Vec<String>>,
 
+    /// Send a Discord webhook notification when adding a new item [env: NIXPKGS_NOTIFIER_NOTIFY_ON_ADD] [default: true].
+    #[arg(long, conflicts_with = "no_notify_on_add")]
+    pub notify_on_add: bool,
+
+    /// Disable Discord webhook notifications when adding a new item.
+    #[arg(long, conflicts_with = "notify_on_add")]
+    pub no_notify_on_add: bool,
+
     /// Seed items (number, #number, owner/repo#number, or GitHub URL) to register at startup [env: NIXPKGS_NOTIFIER_WATCH].
     #[arg(long = "watch")]
     pub watch: Vec<String>,
@@ -95,6 +103,13 @@ pub struct ServeArgs {
 
 impl ServeArgs {
     pub fn to_overrides(&self, global_config: Option<PathBuf>) -> CliServeOverrides {
+        let notify_on_add = if self.notify_on_add {
+            Some(true)
+        } else if self.no_notify_on_add {
+            Some(false)
+        } else {
+            None
+        };
         CliServeOverrides {
             config_file: global_config,
             listen: self.listen.clone(),
@@ -111,6 +126,7 @@ impl ServeArgs {
             no_branches: self.no_branches,
             base_branches: self.base_branches.clone(),
             events: self.events.clone(),
+            notify_on_add,
             watch: self.watch.clone(),
         }
     }
@@ -665,6 +681,40 @@ mod tests {
                 "--branches",
                 "staging",
                 "--no-branches"
+            ])
+            .is_err()
+        );
+
+        // --notify-on-add and --no-notify-on-add map to Option<bool> and conflict with each other.
+        let no_notify =
+            Cli::try_parse_from(["nixpkgs-notifier", "serve", "--no-notify-on-add"]).unwrap();
+        match no_notify.command {
+            Commands::Serve(args) => {
+                assert_eq!(args.to_overrides(None).notify_on_add, Some(false));
+            }
+            other => panic!("expected Serve, got {other:?}"),
+        }
+        let yes_notify =
+            Cli::try_parse_from(["nixpkgs-notifier", "serve", "--notify-on-add"]).unwrap();
+        match yes_notify.command {
+            Commands::Serve(args) => {
+                assert_eq!(args.to_overrides(None).notify_on_add, Some(true));
+            }
+            other => panic!("expected Serve, got {other:?}"),
+        }
+        let default_notify = Cli::try_parse_from(["nixpkgs-notifier", "serve"]).unwrap();
+        match default_notify.command {
+            Commands::Serve(args) => {
+                assert_eq!(args.to_overrides(None).notify_on_add, None);
+            }
+            other => panic!("expected Serve, got {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "nixpkgs-notifier",
+                "serve",
+                "--notify-on-add",
+                "--no-notify-on-add"
             ])
             .is_err()
         );

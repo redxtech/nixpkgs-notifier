@@ -33,6 +33,7 @@ you can identify a pull request or issue in four formats across the CLI, API, co
 
 | milestone code | trigger |
 | --- | --- |
+| `item_added` | you add a new pull request or issue to the watch list (disable with `notify_on_add = false`) |
 | `pr_merged` | pull request merges into its target base branch |
 | `branch:<name>` | merge commit reaches the configured target branch `<name>` |
 | `pr_closed` | pull request closes without a merge |
@@ -46,7 +47,7 @@ when a pull request targets a non-matching base branch, tracking completes immed
 
 ### baseline snapshots and delivery states
 
-when you add an item, the daemon inspects its current github state first. any milestone already reached at registration time receives `skipped_baseline` status and sends no discord alert. if a merged pull request still awaits downstream branches, it stays `active` and alerts on future landings.
+when you add a new item, the daemon inspects its current github state first. by default, the daemon records an `item_added` event and sends a discord webhook notification. set `notify_on_add = false` to disable that alert. any milestone already reached at registration time receives `skipped_baseline` status and sends no discord alert. if a merged pull request still awaits downstream branches, it stays `active` and alerts on future landings.
 
 | delivery status | meaning |
 | --- | --- |
@@ -148,6 +149,7 @@ client commands resolve the daemon URL in this order:
 | `--no-branches` | `NIXPKGS_NOTIFIER_BRANCHES=none` | `false` | disable downstream branch tracking for `default_repo` (conflicts with `--branches`) |
 | `--base-branches <LIST>` | `NIXPKGS_NOTIFIER_BASE_BRANCHES` | repo default | comma-separated base branches that trigger downstream tracking in `default_repo` |
 | `--events <LIST>` | `NIXPKGS_NOTIFIER_EVENTS` | `pr_merged,pr_branch,pr_closed,issue_closed` | comma-separated notification event tokens |
+| `--notify-on-add` / `--no-notify-on-add` | `NIXPKGS_NOTIFIER_NOTIFY_ON_ADD` | `true` | enable or disable discord webhook notifications when you add a new item |
 | `--watch <ITEM>` | `NIXPKGS_NOTIFIER_WATCH` | `[]` | item to seed on startup (repeatable flag, or comma-separated env list) |
 
 ## configuration
@@ -180,6 +182,7 @@ default_repo = "NixOS/nixpkgs"
 branches = ["nixpkgs-unstable", "nixos-unstable"]
 base_branches = ["master", "staging", "staging-next"]
 events = ["pr_merged", "pr_branch", "pr_closed", "issue_closed"]
+notify_on_add = true
 watch = [
   "351234",
   "#351235",
@@ -208,6 +211,7 @@ top-level TOML keys:
 - `branches`: downstream target branches for `default_repo`
 - `base_branches`: base branches eligible for downstream tracking in `default_repo` (`"*"` matches every base branch)
 - `events`: global milestone notification filter tokens (default: `["pr_merged", "pr_branch", "pr_closed", "issue_closed"]`)
+- `notify_on_add`: boolean flag that controls whether adding a new item sends a discord notification (default: `true`)
 - `watch`: list of item identifiers or URLs to register at daemon startup
 - `[repos."owner/repo"]`: per-repository table accepting optional `branches`, `base_branches`, and `events` keys (omitted `events` inherit top-level `events`)
 
@@ -265,7 +269,7 @@ the daemon serves a JSON API under `/api/v1` on the same listener as the web das
 | method | path | status | description |
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/health` | `200` | return `{"status": "ok"}` |
-| `GET` | `/api/v1/config` | `200` | return `default_repo`, `default_rule`, `repos`, and `auth_required` without secrets |
+| `GET` | `/api/v1/config` | `200` | return `default_repo`, `default_rule`, `repos`, `auth_required`, and `notify_on_add` without secrets |
 | `POST` | `/api/v1/items` | `201`, `200`, `401` | accept `{"input": "<item>"}` and return `WatchedItemSummary` (`201` new, `200` existing) |
 | `GET` | `/api/v1/items` | `200` | list `WatchedItemSummary` items, supporting `status` (`active`, `completed`, `all`) and `repo` (`owner/repo`) |
 | `DELETE` | `/api/v1/items/{number}` | `204`, `401`, `404` | remove item `{number}` in `default_repo` |
@@ -384,6 +388,7 @@ leave `enable = false` (the default) on client machines to install the CLI binar
 | `branches` | `null` or `list of string` | `null` | target branches for `defaultRepo` (`null` applies repository defaults) |
 | `baseBranches` | `null` or `list of string` | `null` | base branches for `defaultRepo` (`null` applies repository defaults) |
 | `events` | `list of string` | `["pr_merged" "pr_branch" "pr_closed" "issue_closed"]` | milestone event filter tokens |
+| `notifyOnAdd` | `bool` | `true` | send a discord webhook notification when you add a new pull request or issue |
 | `repos.<name>` | `attrs of submodule` | `{}` | per-repository submodule with optional `branches`, `baseBranches`, and `events` overrides |
 | `watch` | `list of (positive int or string)` | `[]` | startup seed items accepting positive integers or strings |
 
@@ -452,7 +457,7 @@ the script executes five automated stages:
 2. start a local `nixpkgs-notifier` daemon against that repository (default bind address `127.0.0.1:18787`).
 3. create two pull requests and one issue, then register them by bare number, `owner/repo#number`, and URL.
 4. merge one pull request, push `master` to both unstable branches, close the second pull request, and close the issue.
-5. verify that all three items reach `completed` status and all five discord notifications reach `delivered` status.
+5. verify that all three items reach `completed` status and all eight discord notifications reach `delivered` status.
 
 run the live smoke test:
 

@@ -64,6 +64,7 @@ let
       poll_interval_secs = cfg.pollInterval;
       default_repo = cfg.defaultRepo;
       inherit (cfg) events;
+      notify_on_add = cfg.notifyOnAdd;
       watch = map toString cfg.watch;
     }
     // lib.optionalAttrs (cfg.discordWebhookUrl != null) {
@@ -289,6 +290,13 @@ in
         Milestone event tokens that trigger Discord webhook notifications.
         Valid tokens are `pr_merged`, `pr_branch`, `branch:<name>`, `pr_closed`, `issue_closed`, `all`, and `none`.
       '';
+    };
+
+    notifyOnAdd = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      example = false;
+      description = "Send a Discord webhook notification when a new pull request or issue is added to the watch list.";
     };
 
     repos = lib.mkOption {
